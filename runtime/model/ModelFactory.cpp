@@ -6,6 +6,7 @@
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
+#include "model/Step35.hpp"
 #include "model/VisionLoader.hpp"
 
 #include <sys/sysctl.h>
@@ -60,6 +61,10 @@ TargetWeights readTarget(metal::MetalBackend &backend, const FlintLayout &layout
   return loadFlintWeights(backend, layout, files);
 }
 
+TargetWeights readTarget(metal::MetalBackend &backend, const Step35Layout &layout, const QwenTargetFiles &files) {
+  return loadStep35Weights(backend, layout, files);
+}
+
 TargetWeights readTarget(metal::MetalBackend &backend, const Inkling2LoopLayout &layout,
                          const QwenTargetFiles &files) {
   return loadInkling2LoopWeights(backend, layout, files);
@@ -85,6 +90,8 @@ SparseRowStoreOptions streamedTableRows(const Qwen3_8Layout &) { return {}; }
 SparseRowStoreOptions streamedTableRows(const Qwen3_6MoeLayout &) { return {}; }
 
 SparseRowStoreOptions streamedTableRows(const FlintLayout &) { return {}; }
+
+SparseRowStoreOptions streamedTableRows(const Step35Layout &) { return {}; }
 
 StreamedParts StreamedParts::loaded(const LoadedModel &model, bool kv) noexcept {
   const SparseRowStore *table = model.streamedTable();

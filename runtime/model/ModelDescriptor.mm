@@ -487,7 +487,42 @@ void validateTextConfig(NSDictionary *text, const FlintLayout &target, TargetSou
     if (text[@(key)]) requireBooleans(text, "text config", {{key, false}});
 }
 
-// Inkling-2-Mini's text configuration, in its config.json's text_config (its
+// Step-3.7-Flash's text configuration, its config.json at the top level (the
+// installer's, derived from its GGUF): the sizes every family's holds
+// (sizeDifference), then its dense, routed and shared FFN widths, the experts
+// a token takes and its biased sigmoid router, its leading dense layers
+// (mlp_only_layers), its window, the layers that slide (layer_types) and its
+// stop token. Its full-attention layers' heads (num_full_attention_heads) are
+// the layout's, and the RMS epsilon its GGUF states (1e-5) is not the
+// kernels', a documented deviation (Step35.hpp): a config states the kernels'.
+void validateTextConfig(NSDictionary *text, const Step35Layout &target, TargetSource source) {
+  const std::string_view name = sourceName(source);
+  if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
+  requireNumbers(text, name, "text config",
+                 {{"intermediate_size", target.intermediateSize},
+                  {"moe_intermediate_size", target.expertIntermediateSize},
+                  {"shared_expert_intermediate_size", target.sharedExpertSlices * target.expertIntermediateSize},
+                  {"num_experts", target.experts},
+                  {"num_experts_per_tok", target.expertsPerToken},
+                  {"sliding_window", target.slidingWindow}});
+  requireEqual(requireString(text, @"router_score_function", "text config router_score_function"), "sigmoid", name,
+               "text config router_score_function");
+  requireBooleans(text, "text config", {{"norm_topk_prob", true}});
+  requireLayerTypes(requireArray(text, @"layer_types", "text config layer_types"), target, name,
+                    "text config layer_types");
+  std::vector<uint32_t> dense(target.leadingDenseLayers);
+  std::iota(dense.begin(), dense.end(), 0u);
+  requireWholes(requireArray(text, @"mlp_only_layers", "text config mlp_only_layers"), dense, name,
+                "text config mlp_only_layers");
+  requireWholes(requireArray(text, @"eos_token_id", "text config eos_token_id"), target.stopTokens.tokens(), name,
+                "text config eos_token_id");
+  if (text[@"num_full_attention_heads"])
+    requireNumbers(text, name, "text config", {{"num_full_attention_heads", target.fullAttentionQueryHeads}});
+  if (text[@"rope_theta"]) requireNumbers(text, name, "text config", {{"rope_theta", target.rotaryTheta}});
+  if (text[@"rms_norm_eps"]) requireNumbers(text, name, "text config", {{"rms_norm_eps", SPLASH_RMS_EPSILON}});
+  for (const char *key : {"attention_bias", "tie_word_embeddings"})
+    if (text[@(key)]) requireBooleans(text, "text config", {{key, false}});
+}
 // release's or an MLX conversion's, or the one the installer derives from its
 // GGUF, whose metadata its plan checks, ggufTargetPlan): the sizes
 // (sizeDifference), then the rest as the layout's values make them: its
@@ -500,6 +535,7 @@ void validateTextConfig(NSDictionary *text, const FlintLayout &target, TargetSou
 // residual, softcaps, router bias and scale, shared experts (none), stop
 // token, RMS epsilon and bias-free attention; its clip and log-scaling alpha
 // are held as the layout's F32 values, the nearest F32 of the config's.
+// Inkling-2-Mini's text configuration, in its config.json's text_config (its
 void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, TargetSource source) {
   const std::string_view name = sourceName(source);
   if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);

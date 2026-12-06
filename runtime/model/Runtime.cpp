@@ -293,6 +293,8 @@ QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk
   buffers.attentionOutput = t(TargetTensor::AttentionOutput);
   buffers.ropeCos = t(TargetTensor::RopeCos);
   buffers.ropeSin = t(TargetTensor::RopeSin);
+  buffers.ropeCosFull = t(TargetTensor::RopeCosFull);
+  buffers.ropeSinFull = t(TargetTensor::RopeSinFull);
   buffers.moe = target.moeScratch(chunk);
   return buffers;
 }
@@ -1436,10 +1438,15 @@ struct Runtime::Impl {
                      uint32_t targetRows, MetalBuffer draftPositions,
                      uint32_t draftRows, MetalBuffer targetCos,
                      MetalBuffer targetSin, MetalBuffer draftCos,
-                     MetalBuffer draftSin) const {
+                     MetalBuffer draftSin, MetalBuffer targetCosFull = {},
+                     MetalBuffer targetSinFull = {}) const {
     // A target without RoPE builds no target tables, its draft's alone.
     const uint32_t rotatedRows = geometry.target.rotaryPairs ? targetRows : 0;
     if (!rotatedRows && !draftRows) return;
+    const MetalBuffer positions = targetPositions;
+    const MetalBuffer draftPos = draftPositions;
+    const MetalBuffer draftCs = draftCos;
+    const MetalBuffer draftSn = draftSin;
     ops::RoPE::addTables(
         graph, std::move(targetPositions), std::move(draftPositions),
         prefillArena->get(PrefillTensor::TargetInverseFrequencies),
@@ -1450,6 +1457,20 @@ struct Runtime::Impl {
          .draft_rows = draftRows,
          .target_scale = geometry.target.ropeScaling.attentionFactor()},
         kPrefillRows, geometry.target.rotaryPairs);
+    // A target whose full-attention layers' RoPE is its own
+    // (perLayerAttentionHeads) builds their tables of the same rows. The
+    // positions buffer is the chunk's own (the caller's targetPositions); the
+    // draft's buffers stand bound, of no rows, which the kernel never reads.
+    if (geometry.target.fullRotaryPairs && rotatedRows)
+      ops::RoPE::addTables(
+          graph, positions, draftPos,
+          prefillArena->get(PrefillTensor::TargetInverseFrequenciesFull),
+          prefillArena->get(PrefillTensor::DraftInverseFrequencies),
+          std::move(targetCosFull), std::move(targetSinFull), draftCs, draftSn,
+          {.target_rows = rotatedRows,
+           .draft_rows = 0,
+           .target_scale = geometry.target.ropeScaling.attentionFactor()},
+          kPrefillRows, geometry.target.fullRotaryPairs);
   }
 
   // A constrained lane keeps its final prompt row, which prefill leaves at
@@ -2458,7 +2479,8 @@ struct Runtime::Impl {
       if (begins) {
         addRopeTables(graph, p(PrefillTensor::TargetPositions), chunk.rows, p(PrefillTensor::DraftPositions),
                       chunk.capturedRows, model.buffers.ropeCos, model.buffers.ropeSin,
-                      p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin));
+                      p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin), model.buffers.ropeCosFull,
+                      model.buffers.ropeSinFull);
         targetModel->addEmbedding(graph, p(PrefillTensor::InputTokens), model.buffers.hidden[0], chunk.rows);
       }
       for (uint32_t s = 0; s < chunk.sequences.size(); ++s) {
@@ -3211,6 +3233,14 @@ struct Runtime::Impl {
                                decodeArena->lanesRows(TargetTensor::RopeCos, step.lanes),
                                decodeArena->lanesRows(TargetTensor::RopeSin, step.lanes), step,
                                geometry.target.ropeScaling.attentionFactor(), geometry.target.rotaryPairs);
+    // A target whose full-attention layers' RoPE is its own
+    // (perLayerAttentionHeads) builds their tables of the same rows.
+    if (geometry.target.fullRotaryPairs)
+      ops::RoPE::addTreeTables(graph, layout, tree, anchors.first(step.lanes),
+                               prefillArena->get(PrefillTensor::TargetInverseFrequenciesFull),
+                               decodeArena->lanesRows(TargetTensor::RopeCosFull, step.lanes),
+                               decodeArena->lanesRows(TargetTensor::RopeSinFull, step.lanes), step,
+                               geometry.target.ropeScaling.attentionFactor(), geometry.target.fullRotaryPairs);
   }
 
   // A stop token or the last budgeted token needs no target work of its own:

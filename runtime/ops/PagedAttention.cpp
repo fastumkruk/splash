@@ -68,6 +68,11 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{24, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g12_vt", "_kv2_vt"},
     CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt"},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
+    // Step-3.7-Flash's (step35): the full-attention layers' 64 query heads of
+    // 32 rotated pairs, and the sliding layers' 96 of 64 pairs over the 511
+    // keys before each row, both gated.
+    CompiledAttention{64, 8, 128, kv::Reads::EveryPage, true, false, 32, false, 0, "_kv8_g8_d128", "_kv8_d128"},
+    CompiledAttention{96, 8, 128, kv::Reads::EveryPage, true, false, 64, false, 511, "_kv8_g12_d128", "_kv8_d128"},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head

@@ -26,7 +26,7 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
+from server.chat_format import FLINT, INKLING2, QWEN, STEP35, ChatFormat
 from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
@@ -50,6 +50,8 @@ FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
+# Step-3.7-Flash's GGUF states no sampling defaults; Qwen's numbers stand in.
+STEP35_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,15 @@ FAMILIES = (
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),
+    # No DFlash2 draft is published for it: serve it with --draft-model (a
+    # locally trained or synthetic one); its GGUF's MTP layers are not one.
+    ModelFamily(
+        "Step-3.7-Flash",
+        "stepfun-ai/Step-3.7-Flash-DFlash2",
+        STEP35,
+        STEP35_SAMPLING,
+        vision=False,
+    ),
     # Its vision tower is its release's and its MLX conversions' own, and an
     # inkling2v projector beside its GGUFs: Unsloth publishes it in BF16, F16
     # and F32, ggml-org in BF16 and Q8_0.

@@ -187,6 +187,18 @@ INKLING2_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+# The deepseek-v3 profile (llama.cpp's DEEPSEEK3_LLM, llama-vocab.cpp), which
+# Step-3.7-Flash's GGUF states: digits in runs of up to three, runs of Han,
+# hiragana and katakana, then a letter run an ASCII punctuation mark may open,
+# a letter run with a leading non-letter, punctuation runs and whitespace.
+DEEPSEEK_V3_PATTERNS = (
+    r"\p{N}{1,3}",
+    "[一-龥぀-ゟ゠-ヿ]+",
+    r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+"
+    r"|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+"
+    r"| ?[\p{P}\p{S}]+[\r\n]*"
+    r"|\s*[\r\n]+|\s+(?!\S)|\s+",
+)
 # Each GGUF tokenizer profile (tokenizer.ggml.pre) Splash derives a tokenizer
 # for: the patterns that split text, each isolating its matches, in order;
 # whether text is NFC-normalized before them; and whether its BPE takes a
@@ -197,6 +209,7 @@ TOKENIZER_PROFILES = {
     "qwen4": ((QWEN35_PATTERN,), False, True),
     "flint": (FLINT_PATTERNS, False, False),
     "inkling2": ((INKLING2_PATTERN,), False, True),
+    "deepseek-v3": (DEEPSEEK_V3_PATTERNS, False, False),
 }
 # The GGUF token types (llama_token_type) a byte-level BPE vocabulary uses:
 # control tokens are special added tokens, user-defined ones added tokens
@@ -267,8 +280,14 @@ def tokenizer_files(metadata):
         if not isinstance(merge, str) or len(parts := merge.split(" ")) != 2:
             raise ModelError("invalid GGUF BPE merge")
         pairs.append(tuple(parts))
+    # Step-3.7-Flash's GGUF states add_bos_token, but Splash never inserts a
+    # token automatically: its chat template opens with {{bos_token}}. Any
+    # other automatic insertion is unsupported.
     for key in ("tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"):
-        if metadata.values.get(key, False) is not False:
+        if metadata.values.get(key, False) is not False and not (
+            key == "tokenizer.ggml.add_bos_token"
+            and text_architecture(metadata) == "step35"
+        ):
             raise ModelError("GGUF automatic BOS/EOS insertion is unsupported: " + key)
     try:
         backend = Tokenizer(
@@ -375,6 +394,10 @@ def model_config(metadata, vision=None):
         # The routed experts, which a pruned release keeps fewer of than its
         # family; the engine plans, sizes and loads them by this count.
         fields["num_experts"] = "expert_count"
+    if architecture.per_layer_heads:
+        # An architecture whose layers differ in their query heads (step35):
+        # its text_config states both counts (step35_text_config).
+        del fields["num_attention_heads"]
     text = {name: layer_size(metadata, arch, key) for name, key in fields.items()}
     text.update(
         num_hidden_layers=loaded_layers(metadata, arch),
@@ -539,6 +562,55 @@ def flint_text_config(metadata, arch):
             layer for layer, rotates in enumerate(rotated) if not rotates
         ],
         "eos_token_id": stops,
+    }
+
+
+def step35_text_config(metadata, arch):
+    """What Step-3.7-Flash's flat config.json states beyond the sizes every
+    architecture's does, from its header: the query heads of its
+    sliding-window layers (num_attention_heads) and of every fourth
+    full-attention layer (num_full_attention_heads), whose head counts the
+    header states per layer; the dense, routed and shared experts' FFN
+    widths; the experts each token takes and how the router weighs them; the
+    leading dense layers; the sliding window and the layers that slide
+    (attention.sliding_window_pattern); the sliding layers' RoPE base; and
+    the token that ends a turn. Its rms_norm_eps is the kernels' (1e-6), not
+    the header's 1e-5, a documented deviation (Step35.hpp). The engine's
+    model check holds each to the family's, and the header to them."""
+    gating = metadata.require(arch + ".expert_gating_func", int)
+    if gating not in EXPERT_GATING_FUNCTIONS:
+        raise ModelError(f"unsupported GGUF expert gating function: {gating}")
+    sliding = layer_pattern(metadata, arch, "attention.sliding_window_pattern")
+
+    def heads(layers):
+        return layer_size(metadata, arch, "attention.head_count", layers)
+
+    return {
+        "num_attention_heads": heads(
+            [layer for layer, slides in enumerate(sliding) if slides]
+        ),
+        "num_full_attention_heads": heads(
+            [layer for layer, slides in enumerate(sliding) if not slides]
+        ),
+        "intermediate_size": metadata.positive(arch + ".feed_forward_length"),
+        "moe_intermediate_size": metadata.positive(
+            arch + ".expert_feed_forward_length"
+        ),
+        "shared_expert_intermediate_size": metadata.positive(
+            arch + ".expert_shared_feed_forward_length"
+        ),
+        "num_experts_per_tok": metadata.positive(arch + ".expert_used_count"),
+        "norm_topk_prob": metadata.require(arch + ".expert_weights_norm", bool),
+        "router_score_function": EXPERT_GATING_FUNCTIONS[gating],
+        "mlp_only_layers": list(range(dense_layers(metadata, arch))),
+        "sliding_window": metadata.positive(arch + ".attention.sliding_window"),
+        "layer_types": [
+            "sliding_attention" if slides else "full_attention"
+            for slides in sliding
+        ],
+        "rope_theta": real(metadata, arch + ".rope.freq_base_swa"),
+        "rms_norm_eps": 1e-6,
+        "eos_token_id": [metadata.require("tokenizer.ggml.eos_token_id", int)],
     }
 
 
@@ -816,6 +888,10 @@ class Architecture:
     # Whether its configuration is flat, the text model's at its top, as
     # Flint's is; otherwise under text_config, as Qwen's and Inkling 2's are.
     flat: bool = False
+    # Whether its layers differ in their query heads (step35), the header's
+    # attention.head_count an array: text_config, not model_config, states
+    # the head counts.
+    per_layer_heads: bool = False
 
 
 # The GGUF text architectures Splash serves, by general.architecture.
@@ -829,6 +905,14 @@ ARCHITECTURES = {
         leading_dense=True,
         text_config=flint_text_config,
         flat=True,
+    ),
+    "step35": Architecture(
+        "step35",
+        moe=True,
+        leading_dense=True,
+        text_config=step35_text_config,
+        flat=True,
+        per_layer_heads=True,
     ),
     "inkling2_loop": Architecture(
         "inkling2_loop_text", moe=True, text_config=inkling2_text_config

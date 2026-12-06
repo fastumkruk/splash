@@ -338,6 +338,27 @@ QWEN = ChatFormat(
     turn_openings=("<|im_start|>user", "<|im_start|>assistant", "<|im_start|>tool"),
     image_pad="<|image_pad|>",
 )
+# Step-3.7-Flash's (Step35.hpp): the turn end <|im_end|> alone ends a turn
+# (its EOS), and the generation prompt, <|im_start|>assistant\n<think>\n,
+# always opens the think block; the request's effort reaches the model as the
+# template's "Reasoning: EFFORT" system line. A call is Qwen's XML
+# (QWEN_XML), and a tool result is a tool_response turn.
+STEP35 = ChatFormat(
+    stop_tokens=("<|im_end|>",),
+    think_end_id=128799,
+    think_start_ids=(),
+    call_open_id=128008,
+    call_syntax=QWEN_XML,
+    reasoning_switch=True,
+    calls_end_reasoning=True,
+    message_boundary="<|im_end|>",
+    turn_openings=(
+        "<|im_start|>user",
+        "<|im_start|>assistant",
+        "<|im_start|>tool_response",
+    ),
+    image_pad=None,
+)
 # Flint's: <|end_of_text|> and the role tokens <|user|>, <|observation|> and
 # <|developer|> as stop tokens, and a generation prompt, <|assistant|> alone,
 # that leaves reasoning to the model. Every chat prompt ends with the

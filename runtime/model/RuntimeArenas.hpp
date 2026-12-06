@@ -260,6 +260,10 @@ enum class TargetTensor : uint32_t {
   AttentionOutput,
   RopeCos,
   RopeSin,
+  // The full-attention layers' RoPE tables, of a geometry whose full layers'
+  // RoPE is its own (QwenTargetDimensions::perLayerAttentionHeads); empty else.
+  RopeCosFull,
+  RopeSinFull,
   // One tensor per ops::kMoeScratchFields entry, in its order (moeScratchTensor).
   MoeScratch,
   MoeScratchLast = MoeScratch + ops::kMoeScratchFields.size() - 1,
@@ -301,6 +305,8 @@ struct TargetRows final {
   case TargetTensor::Hidden1:
   case TargetTensor::RopeCos:
   case TargetTensor::RopeSin:
+  case TargetTensor::RopeCosFull:
+  case TargetTensor::RopeSinFull:
   case TargetTensor::Normalized:
   case TargetTensor::GdnOutput:
   case TargetTensor::AttentionOutput:
@@ -358,6 +364,8 @@ enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Co
   case TargetTensor::AttentionOutput:
   case TargetTensor::RopeCos:
   case TargetTensor::RopeSin:
+  case TargetTensor::RopeCosFull:
+  case TargetTensor::RopeSinFull:
   case TargetTensor::MoeScratch:
   case TargetTensor::MoeScratchLast:
   case TargetTensor::Count:
@@ -489,6 +497,9 @@ enum class PrefillTensor : uint32_t {
   TargetPositions,
   DraftPositions,
   TargetInverseFrequencies,
+  // The full-attention layers' inverse frequencies, of a geometry whose full
+  // layers' RoPE is its own (QwenTargetDimensions::fullRotaryPairs).
+  TargetInverseFrequenciesFull,
   DraftInverseFrequencies,
   ContextProjected,
   ContextHidden,
@@ -584,6 +595,17 @@ public:
     if (geometry.target.rotaryPairs)
       rotaryInverseFrequencies(geometry.target.rotaryTheta, geometry.target.rotaryPairs,
                                geometry.target.ropeScaling, {target, geometry.target.rotaryPairs});
+    // The full-attention layers' table of a geometry whose RoPE is per-layer
+    // (fullRotaryPairs): its base's frequencies, each pair's divided by its
+    // factor (the GGUF's rope_freqs, which loading checked against them).
+    if (geometry.target.fullRotaryPairs) {
+      auto *full = static_cast<float *>(get(PrefillTensor::TargetInverseFrequenciesFull).contents());
+      if (!full) throw std::logic_error("RoPE frequencies are not CPU-visible");
+      rotaryInverseFrequencies(geometry.target.fullRotaryTheta, geometry.target.fullRotaryPairs,
+                               geometry.target.ropeScaling, {full, geometry.target.fullRotaryPairs});
+      for (uint32_t pair = 0; pair < geometry.target.fullRotaryPairs; ++pair)
+        full[pair] /= geometry.target.fullRotaryFactors[pair];
+    }
     for (uint32_t dim = 0; dim < geometry.draftRotaryPairs(); ++dim) {
       draft[dim] = std::pow(geometry.draft.rotaryTheta,
                             -static_cast<float>(dim) / geometry.draftRotaryPairs());

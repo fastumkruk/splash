@@ -42,6 +42,8 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   }
   put(TargetTensor::RopeCos, bytesFor<float>(rows * target.rotaryPairs));
   put(TargetTensor::RopeSin, bytesFor<float>(rows * target.rotaryPairs));
+  put(TargetTensor::RopeCosFull, bytesFor<float>(rows * target.fullRotaryPairs));
+  put(TargetTensor::RopeSinFull, bytesFor<float>(rows * target.fullRotaryPairs));
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     for (size_t field = 0; field < ops::kMoeScratchFields.size(); ++field)
       put(moeScratchTensor<TargetTensor>(field), shape.moe.*ops::kMoeScratchFields[field].bytes);
@@ -128,6 +130,8 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   put(PrefillTensor::LaneLayout, bytesFor<SplashLaneRows>(geometry.target.lanes));
   put(PrefillTensor::TargetInverseFrequencies,
       bytesFor<float>(geometry.target.rotaryPairs));
+  put(PrefillTensor::TargetInverseFrequenciesFull,
+      bytesFor<float>(geometry.target.fullRotaryPairs));
   put(PrefillTensor::DraftInverseFrequencies,
       bytesFor<float>(geometry.draftRotaryPairs()));
   put(PrefillTensor::ContextProjected,

@@ -80,6 +80,19 @@ struct QwenTargetDimensions {
   // The rotated dimension pairs of each attention head and their RoPE base.
   uint32_t rotaryPairs = 0;
   float rotaryTheta = 0.0F;
+  // A family whose full-attention layers attend with other heads and RoPE
+  // than its sliding-window ones (Step-3.7's, model/Step35.hpp): those
+  // layers' query heads, rotated pairs and RoPE base, zero for a family whose
+  // attention layers are all alike. The sliding layers' values stay in
+  // attentionQueryHeads, rotaryPairs and rotaryTheta, whose kernels, tables
+  // and packed rows the existing code sizes; the full layers' tables are the
+  // target's second pair (TargetTensor::RopeCosFull). fullRotaryFactors
+  // divides the full layers' inverse frequencies pair by pair (a GGUF's
+  // rope_freqs), each 1 where it does not.
+  uint32_t fullAttentionQueryHeads = 0;
+  uint32_t fullRotaryPairs = 0;
+  float fullRotaryTheta = 0.0F;
+  std::array<float, 64> fullRotaryFactors{};
   // How the attention layers attend beyond reading every key up to their row
   // through the RoPE above, each a bit per attention layer, bit a for the
   // a-th (kv::Layout::windowedLayers), zero for none: those of slidingLayers
@@ -199,6 +212,20 @@ struct QwenTargetDimensions {
   [[nodiscard]] constexpr uint32_t gdnLayerCount() const noexcept { return layers - attentionLayerCount(); }
   // Whether its drafts choose their mask token (firstDraftMaskToken).
   [[nodiscard]] constexpr bool draftChoosesMaskToken() const noexcept { return lastDraftMaskToken != 0; }
+  // Whether the full-attention layers' heads and RoPE differ from the
+  // sliding ones' (fullAttentionQueryHeads).
+  [[nodiscard]] constexpr bool perLayerAttentionHeads() const noexcept { return fullAttentionQueryHeads != 0; }
+  // The query heads, rotated pairs and RoPE base of a windowed layer (the
+  // layout's own) or of a full-attention one (its own where it has them).
+  [[nodiscard]] constexpr uint32_t attentionQueryHeadsFor(bool windowed) const noexcept {
+    return !windowed && fullAttentionQueryHeads ? fullAttentionQueryHeads : attentionQueryHeads;
+  }
+  [[nodiscard]] constexpr uint32_t rotaryPairsFor(bool windowed) const noexcept {
+    return !windowed && fullRotaryPairs ? fullRotaryPairs : rotaryPairs;
+  }
+  [[nodiscard]] constexpr float rotaryThetaFor(bool windowed) const noexcept {
+    return !windowed && fullRotaryTheta != 0.0F ? fullRotaryTheta : rotaryTheta;
+  }
   // The tokens of its head's rows: vocabularyTokens, or every row.
   [[nodiscard]] constexpr uint32_t tokens() const noexcept {
     return vocabularyTokens ? vocabularyTokens : vocabularySize;

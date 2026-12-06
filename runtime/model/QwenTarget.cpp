@@ -3,6 +3,7 @@
 #include "model/Flint.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
+#include "model/Step35.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/Embedding.hpp"
@@ -76,6 +77,12 @@ void QwenTarget::requireSharedAttention() const {
   if (!ops::PagedAttention::compiles(geometry_.attentionQueryHeads, geometry_.kvLayout, geometry_.attentionGate,
                                      geometry_.rotaryPairs))
     throw std::invalid_argument("no attention kernel for the target's output gate and RoPE");
+  // A target whose full-attention layers attend with other heads and RoPE
+  // (perLayerAttentionHeads) compiles their kernels too.
+  if (geometry_.perLayerAttentionHeads() &&
+      !ops::PagedAttention::compiles(geometry_.fullAttentionQueryHeads, geometry_.kvLayout, geometry_.attentionGate,
+                                     geometry_.fullRotaryPairs))
+    throw std::invalid_argument("no attention kernel for the full-attention layers' output gate and RoPE");
 }
 
 void QwenTarget::requireDraftRows(bool inputs, bool normedTokens) const {
@@ -199,7 +206,9 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
 void QwenTarget::planAttention(PrefillStep &step) const {
   const ops::AttentionWorkspace workspace{step.buffers.attentionPartials.sizeBytes(),
                                           step.buffers.attentionStatistics.sizeBytes()};
-  step.attention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
+  // The plan the full-attention layers run takes their heads where the
+  // geometry's differ from the sliding layers' (perLayerAttentionHeads).
+  step.attention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeadsFor(false),
                                               geometry_.kvLayout, workspace));
   if (const uint32_t window = geometry_.kvLayout.windowTokens)
     step.windowedAttention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
@@ -314,10 +323,17 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
              {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
               .prepared = std::move(normalized)},
              mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  // A full-attention layer of a geometry whose full layers attend with other
+  // heads and RoPE (perLayerAttentionHeads) reads its own tables and heads; a
+  // windowed one the layout's.
+  const bool windowed = variant.windowTokens != 0;
+  const uint32_t queryHeads = geometry_.attentionQueryHeadsFor(windowed);
+  const metal::MetalBuffer &ropeCos = !windowed && geometry_.perLayerAttentionHeads() ? b.ropeCosFull : b.ropeCos;
+  const metal::MetalBuffer &ropeSin = !windowed && geometry_.perLayerAttentionHeads() ? b.ropeSinFull : b.ropeSin;
   // The q/k projection stores each row's key and value in its page slot.
-  ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
+  ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, ropeCos, ropeSin,
                                      b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
-                                     geometry_.attentionQueryHeads, geometry_.kvLayout, variant);
+                                     queryHeads, geometry_.kvLayout, variant);
   std::array<ops::AttentionHistory, ExecutionLimits::maximumBatchWidth> histories{};
   if (step.decode) {
     std::array<ops::AttentionBlocks, ExecutionLimits::maximumBatchWidth> attended{};
@@ -594,6 +610,8 @@ template std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_8Weights &, cons
 template std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_6MoeWeights &, const QwenTargetGeometry &,
                                                     metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
 template std::unique_ptr<QwenTarget> makeQwenTarget(const FlintWeights &, const QwenTargetGeometry &,
+                                                    metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
+template std::unique_ptr<QwenTarget> makeQwenTarget(const Step35Weights &, const QwenTargetGeometry &,
                                                     metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
 
 } // namespace splash::model

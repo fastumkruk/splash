@@ -321,6 +321,10 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer attentionOutput;
   metal::MetalBuffer ropeCos;
   metal::MetalBuffer ropeSin;
+  // The full-attention layers' tables, of a geometry whose full layers' RoPE
+  // is its own (QwenTargetDimensions::perLayerAttentionHeads); unset else.
+  metal::MetalBuffer ropeCosFull;
+  metal::MetalBuffer ropeSinFull;
   // The RoPE inverse frequencies the tables were made of (rotaryPairs).
   metal::MetalBuffer ropeInverseFrequencies;
   // Each sequence's rows of the chunk (SplashLaneRows), as the host writes

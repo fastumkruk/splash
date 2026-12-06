@@ -241,6 +241,39 @@ public:
     image_.repack(std::move(repack));
   }
 
+  // The packed queries-and-gate projection of an attention layer whose GGUF
+  // holds its queries [heads * headDim, hidden] and one gate row per head
+  // [heads, hidden] apart (Step-3.7's attn_q and attn_gate): the image's rows
+  // hold each head's queries, then its gate row replicated over the head's
+  // rows, the per-element gate the packed attention kernels read
+  // (common/attention_gate.h). Both tensors must share a format.
+  void gatedAttention(const std::string &qName, const std::string &gateName, uint64_t heads, uint64_t headDim,
+                      uint64_t hidden) {
+    const GgufTensor *q = find(qName, quantizedType);
+    const GgufTensor *gate = find(gateName, quantizedType);
+    if (!q || !gate) return;
+    if (q->rows() != heads * headDim || q->columns() != hidden) throw GgufError("unexpected shape for " + qName);
+    if (gate->rows() != heads || gate->columns() != hidden) throw GgufError("unexpected shape for " + gateName);
+    if (q->type != gate->type) throw GgufError(qName + " and " + gateName + " must share a type");
+    const uint32_t format = imageFormat(*q);
+    const uint64_t rowBytes = ggufRowBytes(kQuantFormats[format], hidden);
+    Repack repack = image_.planes(format, tiledRows(2 * heads * headDim), hidden, qName);
+    repack.sources.reserve(heads * (headDim + 1));
+    for (uint64_t head = 0; head < heads; ++head) {
+      TensorRows queries = tensorRows(*q, q->rows(), rowBytes);
+      queries.first = head * headDim;
+      queries.rows = headDim;
+      repack.sources.push_back(queries);
+      for (uint64_t row = 0; row < headDim; ++row) {
+        TensorRows gateRow = tensorRows(*gate, gate->rows(), rowBytes);
+        gateRow.first = head;
+        gateRow.rows = 1;
+        repack.sources.push_back(std::move(gateRow));
+      }
+    }
+    image_.repack(std::move(repack));
+  }
+
   // The format of a routed experts' tensor [N, K] and its rows (planeRows),
   // throwing unless they are whole plane tiles: of BF16 or F16 values that are
   // exactly MXFP8's (a release's MXFP8 experts that Unsloth's UD-Q8_K_XL widens
@@ -714,6 +747,10 @@ void hyperImage(Builder &b, const QwenTargetDimensions &g, const std::string &st
 // mixer and FFN and before the logits.
 struct HybridGguf final {
   static constexpr std::array<std::string_view, 2> architectures{"qwen35", "qwen35moe"};
+  // requireMetadata's generic checks this family keeps: its head counts are
+  // scalars and its RMS epsilon the kernels' one.
+  static constexpr bool perLayerHeads = false;
+  static constexpr bool checksRmsEpsilon = true;
   template <class Expect, class ExpectFloat, class ExpectArray>
   static void metadata(const Expect &, const ExpectFloat &, const ExpectArray &, const QwenTargetDimensions &) {}
   static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
@@ -734,6 +771,8 @@ struct HybridGguf final {
 // layer's FFN, and its table in an image of its own.
 struct Qwen4ExpGguf final {
   static constexpr std::string_view architecture = "qwen4exp";
+  static constexpr bool perLayerHeads = false;
+  static constexpr bool checksRmsEpsilon = true;
 
   // Its arrays: each layer's QSA compress ratio and the PLE layer.
   template <class Expect, class ExpectFloat, class ExpectArray>
@@ -808,6 +847,8 @@ struct Qwen4ExpGguf final {
 // its RoPE rotates whole heads.
 struct FlintGguf final {
   static constexpr std::string_view architecture = "flint";
+  static constexpr bool perLayerHeads = false;
+  static constexpr bool checksRmsEpsilon = true;
   // llama.cpp's expert_gating_func of each router
   // (LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID).
   static constexpr uint64_t kSoftmaxGating = 1, kSigmoidGating = 2;
@@ -851,13 +892,111 @@ struct FlintGguf final {
                      std::vector<Image> &) {}
 };
 
+// Step-3.7-Flash's GGUFs (step35, model/Step35.hpp): every layer attends,
+// those sliding_window_pattern names over a sliding window with RoPE over
+// whole heads of rope.freq_base_swa, the others every key with RoPE of
+// rope.freq_base whose inverse frequencies rope_freqs.weight scales pair by
+// pair; each layer's gate is a row per head (attn_gate), which its image
+// replicates over the head's query rows (Builder::gatedAttention); a norm
+// before each layer's mixer and FFN (ffn_norm) and before the logits; and the
+// FFN of the leading_dense_block_count first layers dense, of the others a
+// MoE with a biased sigmoid router (exp_probs_b.bias, a selection bias an F32
+// per expert) and an ungated shared expert of one routed expert's width. Its
+// RMS epsilon is 1e-5, not the kernels' one (checksRmsEpsilon): the kernels
+// keep theirs, a documented deviation. The last two layers' SwiGLU clamps
+// (swiglu_clamp_exp/shexp) the MoE blocks do not apply, another: the arrays
+// are held to the release's values so that no other variant loads silently.
+struct Step35Gguf final {
+  static constexpr std::string_view architecture = "step35";
+  // Its head counts are per-layer arrays, and its RMS epsilon is not the
+  // kernels' (requireMetadata gates its generic scalar checks on these).
+  static constexpr bool perLayerHeads = true;
+  static constexpr bool checksRmsEpsilon = false;
+  static constexpr uint64_t kSigmoidGating = 2;
+
+  // Its arrays: each layer's query heads (the full-attention layers' own, the
+  // sliding layers' the geometry's), KV heads, sliding window, and the last
+  // two layers' SwiGLU clamps, which splash does not apply.
+  template <class Expect, class ExpectFloat, class ExpectArray>
+  static void metadata(const Expect &expect, const ExpectFloat &expectFloat, const ExpectArray &expectArray,
+                       const QwenTargetDimensions &g) {
+    expect("attention.sliding_window", g.slidingWindow);
+    expect("leading_dense_block_count", g.leadingDenseLayers);
+    // step35 GGUFs name the shared expert by its width instead of a count:
+    // one routed expert's width per sharedExpertSlices slice.
+    expect("expert_shared_feed_forward_length", uint64_t{g.sharedExpertSlices} * g.expertIntermediateSize);
+    expect("expert_gating_func", kSigmoidGating);
+    expect("expert_weights_norm", 1);
+    expect("moe_every_n_layers", 1);
+    expectFloat("expert_weights_scale", g.expertRoutedScale);
+    expectFloat("rope.freq_base", g.fullRotaryTheta);
+    expectFloat("rope.freq_base_swa", g.rotaryTheta);
+    expectFloat("attention.layer_norm_rms_epsilon", 1e-5);
+    expectArray("attention.head_count", [&g](std::span<const double> values) {
+      bool matches = values.size() == g.layers;
+      for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+        matches = values[layer] == double(g.attentionQueryHeadsFor(layer % 4 != 0));
+      return matches;
+    });
+    expectArray("attention.head_count_kv", [&g](std::span<const double> values) {
+      return values.size() == g.layers &&
+             std::ranges::all_of(values, [&](double heads) { return heads == double(g.attentionKvHeads); });
+    });
+    expectArray("attention.sliding_window_pattern", [&g](std::span<const double> values) {
+      bool matches = values.size() == g.layers;
+      for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+        matches = values[layer] == double(layer < 64 && (g.slidingLayers >> layer & 1));
+      return matches;
+    });
+    expectArray("swiglu_clamp_exp", [&g](std::span<const double> values) {
+      bool matches = values.size() == g.layers;
+      for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+        matches = values[layer] == (layer >= g.layers - 2 ? 7.0 : 0.0);
+      return matches;
+    });
+    expectArray("swiglu_clamp_shexp", [&g](std::span<const double> values) {
+      bool matches = values.size() == g.layers;
+      for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+        matches = values[layer] == (layer >= g.layers - 2 ? 16.0 : 0.0);
+      return matches;
+    });
+  }
+
+  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+    const std::string p = prefix(index);
+    const bool windowed = (g.slidingLayers >> index & 1) != 0;
+    const uint64_t heads = g.attentionQueryHeadsFor(windowed);
+    b.floatNorm(p + "attn_norm.weight", g.hiddenSize);
+    b.gatedAttention(p + "attn_q.weight", p + "attn_gate.weight", heads, g.attentionHeadDimension, g.hiddenSize);
+    const uint64_t kvRows = uint64_t{g.attentionKvHeads} * g.attentionHeadDimension;
+    b.quantized(p + "attn_k.weight", kvRows, g.hiddenSize);
+    b.quantized(p + "attn_v.weight", kvRows, g.hiddenSize);
+    b.floatNorm(p + "attn_q_norm.weight", g.attentionHeadDimension);
+    b.floatNorm(p + "attn_k_norm.weight", g.attentionHeadDimension);
+    b.quantized(p + "attn_output.weight", g.hiddenSize, heads * g.attentionHeadDimension);
+    b.floatNorm(p + "ffn_norm.weight", g.hiddenSize);
+    ffnImage(b, g, p, index);
+    if (g.isMoeLayer(index)) b.floatValues(p + "exp_probs_b.bias", g.experts);
+  }
+  static void head(Builder &b, const QwenTargetDimensions &g) {
+    b.floatNorm("output_norm.weight", g.hiddenSize);
+    // The full layers' RoPE factors, which loading checks against the
+    // layout's (Step35.cpp).
+    b.floatValues("rope_freqs.weight", 64);
+  }
+  static void tables(const GgufFile &, const QwenTargetDimensions &, PlanOptions, Problems &,
+                     std::vector<Image> &) {}
+};
+
 // Calls `use` with what the GGUFs of `architecture` hold: the Qwen4
-// architecture's (Qwen4ExpGguf), Flint's (FlintGguf) or the Qwen3.5 hybrid's
-// (HybridGguf). Another architecture is refused, so a layout without a family
-// here fails by name rather than planning as the hybrid.
+// architecture's (Qwen4ExpGguf), Flint's (FlintGguf), Step-3.7-Flash's
+// (Step35Gguf) or the Qwen3.5 hybrid's (HybridGguf). Another architecture is
+// refused, so a layout without a family here fails by name rather than
+// planning as the hybrid.
 template <class Use> decltype(auto) withFamily(std::string_view architecture, Use &&use) {
   if (architecture == Qwen4ExpGguf::architecture) return use(Qwen4ExpGguf{});
   if (architecture == FlintGguf::architecture) return use(FlintGguf{});
+  if (architecture == Step35Gguf::architecture) return use(Step35Gguf{});
   if (std::ranges::find(HybridGguf::architectures, architecture) == HybridGguf::architectures.end())
     throw GgufError("no GGUF family plans architecture " + std::string(architecture));
   return use(HybridGguf{});
@@ -1212,8 +1351,6 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   const auto expectArray = [&](const char *key, const auto &matches) { check.expectArray(key, matches); };
   expect("block_count", geometry.layers + metadata.unsignedValue(arch + ".nextn_predict_layers").value_or(0));
   expect("embedding_length", geometry.hiddenSize);
-  expect("attention.head_count", geometry.attentionWidth / geometry.attentionHeadDimension);
-  expect("attention.head_count_kv", geometry.attentionKvHeads);
   expect("attention.key_length", geometry.attentionHeadDimension);
   expect("attention.value_length", geometry.attentionHeadDimension);
   // A GGUF whose RoPE rotates whole heads (Flint's) need not state the
@@ -1221,8 +1358,6 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   if (2 * geometry.rotaryPairs != geometry.attentionHeadDimension ||
       metadata.unsignedValue(arch + ".rope.dimension_count"))
     expect("rope.dimension_count", 2ull * geometry.rotaryPairs);
-  expectFloat("rope.freq_base", geometry.rotaryTheta);
-  expectFloat("attention.layer_norm_rms_epsilon", SPLASH_RMS_EPSILON);
   if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type"); scaling && *scaling != "none")
     check.mismatch("rope.scaling.type " + *scaling + " (expected none)");
   if (geometry.gdnLayerCount()) {
@@ -1233,7 +1368,21 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
     expect("ssm.state_size", geometry.gdnHeadDimension);
     expect("ssm.inner_size", uint64_t{geometry.gdnValueHeads} * geometry.gdnHeadDimension);
   }
-  withFamily(architecture, [&](auto family) { family.metadata(expect, expectFloat, expectArray, geometry); });
+  // The family's own checks, and the generic ones it keeps: a family whose
+  // head counts are per-layer arrays (perLayerHeads, Step-3.7's) checks them
+  // itself, as does one whose RMS epsilon is not the kernels'
+  // (checksRmsEpsilon) and one whose full-attention layers' RoPE base differs
+  // from the sliding layers'.
+  withFamily(architecture, [&](auto family) {
+    using Family = decltype(family);
+    if constexpr (!Family::perLayerHeads) {
+      expect("attention.head_count", geometry.attentionWidth / geometry.attentionHeadDimension);
+      expect("attention.head_count_kv", geometry.attentionKvHeads);
+      expectFloat("rope.freq_base", geometry.rotaryTheta);
+    }
+    if constexpr (Family::checksRmsEpsilon) expectFloat("attention.layer_norm_rms_epsilon", SPLASH_RMS_EPSILON);
+    family.metadata(expect, expectFloat, expectArray, geometry);
+  });
   if (geometry.ffnKind == QwenFfnKind::SparseMoe) {
     expect("expert_count", geometry.experts);
     expect("expert_used_count", geometry.expertsPerToken);
