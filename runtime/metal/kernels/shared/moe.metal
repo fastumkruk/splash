@@ -30,6 +30,8 @@ inline uint moe_route_rows(constant MoeRouteParams &params) { return params.rows
 inline uint moe_route_rows(constant MoeBiasedRouteParams &params) { return params.route.rows; }
 inline uint moe_route_top_k(constant MoeRouteParams &params) { return params.top_k; }
 inline uint moe_route_top_k(constant MoeBiasedRouteParams &params) { return params.route.top_k; }
+inline uint moe_route_experts(constant MoeRouteParams &params) { return params.experts; }
+inline uint moe_route_experts(constant MoeBiasedRouteParams &params) { return params.route.experts; }
 inline float moe_route_scale(constant MoeRouteParams &) { return 1.0f; }
 inline float moe_route_scale(constant MoeBiasedRouteParams &params) { return params.scale; }
 // Row `group`'s selection of Slots expert slots, one per thread, biased with
@@ -75,15 +77,15 @@ moe_route_selection(device const float *scores, device const float *bias, device
   // The row's first route: the shared slices' threads route theirs first.
   ulong row_routes;
   if constexpr (Shared > 0) {
-    row_routes = ulong(row) * (params.top_k + Shared);
+    row_routes = ulong(row) * (moe_route_top_k(params) + Shared);
     // Thread s routes shared slice s, the row's route top_k + s.
     if (thread_index < Shared) {
-      const uint route = params.top_k + thread_index;
+      const uint route = moe_route_top_k(params) + thread_index;
       float total = 0.0f;
       if constexpr (SharedGate)
         for (uint partial = 0; partial < Simdgroups; ++partial)
           total += scalar_partials[partial];
-      selected[row_routes + route] = params.experts + thread_index;
+      selected[row_routes + route] = moe_route_experts(params) + thread_index;
       routing_weights[row_routes + route] = SharedGate ? splash_sigmoid(total) : 1.0f;
     }
   }
@@ -224,6 +226,25 @@ kernel void moe_route_select_f32_sigmoid_biased_s0(device const float *scores [[
   threadgroup float ordered[SPLASH_MOE_EXPERT_SLOTS];
   moe_route_select_biased<SPLASH_MOE_EXPERT_SLOTS>(scores, bias, selected, routing_weights, p, group, thread_index,
                                                    simd_lane, simd_group, row_scores, ordered);
+}
+
+// GLM-5.3-Flash's biased selection on SPLASH_MOE_WIDE_EXPERT_SLOTS slots
+// (its 288 experts), with an ungated shared expert of one routed expert's
+// width.
+kernel void moe_route_select_f32_sigmoid_biased_s1(device const float *scores [[buffer(0)]],
+                                                   device const float *bias [[buffer(1)]],
+                                                   device uint *selected [[buffer(2)]],
+                                                   device float *routing_weights [[buffer(3)]],
+                                                   constant MoeBiasedRouteParams &p [[buffer(4)]],
+                                                   uint group [[threadgroup_position_in_grid]],
+                                                   uint thread_index [[thread_index_in_threadgroup]],
+                                                   uint simd_lane [[thread_index_in_simdgroup]],
+                                                   uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float row_scores[SPLASH_MOE_WIDE_EXPERT_SLOTS];
+  threadgroup float ordered[SPLASH_MOE_WIDE_EXPERT_SLOTS];
+  moe_route_selection<SPLASH_MOE_WIDE_EXPERT_SLOTS, MoeRouter::SigmoidNormalized, 1, false>(
+      scores, bias, nullptr, nullptr, selected, routing_weights, p, group, thread_index, simd_lane, simd_group,
+      row_scores, ordered, nullptr);
 }
 
 // Whether a verified grouping leaves routed route `route` out: its row lies

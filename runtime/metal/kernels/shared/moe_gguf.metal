@@ -300,6 +300,25 @@ template [[host_name("moe_expert_gguf_m64_gate_up_s0_softcap4_25")]] kernel MoeE
     moe_expert_gguf_gate_up<64, 1, 0, SoftcappedSwiglu<4, 25>, 1>;
 template [[host_name("moe_expert_gguf_m64_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<64, 2, 0, SoftcappedSwiglu<4, 25>, 1>;
+// GLM-5.3-Flash's: its SwiGLU softcapped at 10 (its compiled routing's
+// activation suffix, ops::kCompiledMoeRoutings); its shared expert of one
+// routed expert's width is the softmax routing's, whose down passes it runs.
+template [[host_name("moe_expert_gguf_m8_gate_up_softcap10_10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<8, 1, 1, SoftcappedSwiglu<10, 10>, 1>;
+template [[host_name("moe_expert_gguf_m8_gate_up_mixed_softcap10_10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<8, 2, 1, SoftcappedSwiglu<10, 10>, 1>;
+template [[host_name("moe_expert_gguf_m16_gate_up_softcap10_10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<16, 1, 1, SoftcappedSwiglu<10, 10>, 1>;
+template [[host_name("moe_expert_gguf_m16_gate_up_mixed_softcap10_10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<16, 2, 1, SoftcappedSwiglu<10, 10>, 1>;
+template [[host_name("moe_expert_gguf_m32_gate_up_softcap10_10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 1, 1, SoftcappedSwiglu<10, 10>, 1>;
+template [[host_name("moe_expert_gguf_m32_gate_up_mixed_softcap10_10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 2, 1, SoftcappedSwiglu<10, 10>, 1>;
+template [[host_name("moe_expert_gguf_m64_gate_up_softcap10_10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<64, 1, 1, SoftcappedSwiglu<10, 10>, 1>;
+template [[host_name("moe_expert_gguf_m64_gate_up_mixed_softcap10_10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<64, 2, 1, SoftcappedSwiglu<10, 10>, 1>;
 // The 8-row passes of two K partitions, decode steps' (ops::MoeConfig::gateUpPartitions, downPartitions).
 template [[host_name("moe_expert_gguf_m8k2_gate_up")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 1, 1, MoeSiluGate, 2>;
@@ -313,3 +332,7 @@ template [[host_name("moe_expert_gguf_m8k2_gate_up_s0_softcap4_25")]] kernel Moe
     moe_expert_gguf_gate_up<8, 1, 0, SoftcappedSwiglu<4, 25>, 2>;
 template [[host_name("moe_expert_gguf_m8k2_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 2, 0, SoftcappedSwiglu<4, 25>, 2>;
+template [[host_name("moe_expert_gguf_m8k2_gate_up_softcap10_10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<8, 1, 1, SoftcappedSwiglu<10, 10>, 2>;
+template [[host_name("moe_expert_gguf_m8k2_gate_up_mixed_softcap10_10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<8, 2, 1, SoftcappedSwiglu<10, 10>, 2>;

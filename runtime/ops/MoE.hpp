@@ -58,9 +58,10 @@ inline constexpr std::array kCompiledMoeRoutings{
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_EXPERT_SLOTS, "_sigmoid_biased_s0", "_s0",
                        true, 4, 25, "_softcap4_25"},
     // GLM-5.3-Flash's: the biased sigmoid selection, and an ungated shared
-    // expert of one routed expert's width, SwiGLU softcapped at 10.
+    // expert of one routed expert's width, whose down and grouping passes are
+    // the softmax routing's (the same shared slices), SwiGLU softcapped at 10.
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 1, false, SPLASH_MOE_WIDE_EXPERT_SLOTS, "_sigmoid_biased_s1",
-                       "_s1", true, 10, 10, "_softcap10_10"},
+                       "", true, 10, 10, "_softcap10_10"},
 };
 
 // A biased selection is the sigmoid router's, of a block whose shared expert
