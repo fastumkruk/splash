@@ -266,6 +266,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/ExecutionPlans.cpp \
 	runtime/ops/GDN.cpp \
 	runtime/ops/InklingVision.cpp \
+	runtime/ops/Kda.cpp \
 	runtime/ops/Linear.cpp \
 	runtime/ops/LinearGguf.cpp \
 	runtime/ops/KernelSelection.cpp \
