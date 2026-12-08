@@ -354,6 +354,24 @@ FLINT = ChatFormat(
     turn_openings=("<|user|>", "<|assistant|>", "<|observation|>"),
     image_pad=None,
 )
+# GLM-5.3-Flash's (Glm5Next.hpp), as its template lays a turn out:
+# <|endoftext|> and the turn ends <|user|> and <|observation|> as stop
+# tokens, and a generation prompt, <|assistant|><think>, that always opens
+# the reasoning, which the template's system line states the request's effort
+# (low, high or max) to, never turning it off. The model closes its think
+# before it answers or calls a tool, whose arguments are GLM_ARGS.
+GLM = ChatFormat(
+    stop_tokens=("<|endoftext|>", "<|user|>", "<|observation|>"),
+    think_end_id=154842,
+    think_start_ids=(),
+    call_open_id=154843,
+    call_syntax=GLM_ARGS,
+    reasoning_switch=True,
+    calls_end_reasoning=False,
+    message_boundary="<|assistant|>",
+    turn_openings=("<|user|>", "<|assistant|>", "<|observation|>"),
+    image_pad=None,
+)
 # Inkling 2's (Inkling2Loop.hpp), as its template and its tokenizer_config's
 # response_template lay a turn out: the model opens each of its messages
 # itself, <|message_model|> then a content kind, its text and

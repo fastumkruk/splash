@@ -32,3 +32,8 @@ not templates distributed with the runtime.
   `Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file` in
   `unsloth/Inkling-2-Mini-GGUF` (revision
   `ae9327c5fbc7333116ba32eee78bb5d2bbefae4f`) holds byte for byte.
+- `glm5.jinja`: embedded `tokenizer.chat_template` of
+  `GLM-5.3-Flash-UD-Q4_K_XL-00001-of-00006.gguf` in `unsloth/GLM-5.3-Flash-GGUF`,
+  file SHA-256 `b59c030090f012b38213bc8c4f78ce10767f2693d730d0dbcd3dc16a5f69e2bc`,
+  an earlier revision of [zai-org/GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)'s
+  `chat_template.jinja` (its tool-result sorting is a simpler loop's).

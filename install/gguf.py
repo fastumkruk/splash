@@ -201,6 +201,13 @@ FLINT_PATTERNS = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 )
+# The glm4 profile: GLM's pattern, as its GGUF tokenizer's pre (glm4) and
+# llama.cpp's chatglm4 pre-tokenizer split text: letter runs without
+# combining marks, digits in runs of up to three, and no normalizer.
+GLM4_PATTERN = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 # The inkling2 profile, as Inkling 2's own tokenizer.json splits text before
 # its byte-level BPE, without a normalizer: o200k's pattern alone, digits in
 # runs of up to three.
@@ -221,6 +228,7 @@ TOKENIZER_PROFILES = {
     "qwen4": ((QWEN35_PATTERN,), False, True),
     "flint": (FLINT_PATTERNS, False, False),
     "inkling2": ((INKLING2_PATTERN,), False, True),
+    "glm4": ((GLM4_PATTERN,), False, False),
 }
 # The GGUF token types (llama_token_type) a byte-level BPE vocabulary uses:
 # control tokens are special added tokens, user-defined ones added tokens
@@ -395,7 +403,15 @@ def model_config(metadata, vision=None):
         "num_key_value_heads": "attention.head_count_kv",
         "head_dim": "attention.key_length",
     }
-    if architecture.moe:
+    if architecture.own_size_names:
+        # GLM-5.3's per-block KV head counts mark its DSA layers, and its
+        # release's configuration names its routed experts n_routed_experts
+        # and its heads' widths qk_head_dim and v_head_dim, never
+        # num_key_value_heads, num_experts or head_dim; glm5_text_config
+        # states them instead.
+        del fields["num_key_value_heads"]
+        del fields["head_dim"]
+    if architecture.moe and not architecture.own_size_names:
         # The routed experts, which a pruned release keeps fewer of than its
         # family; the engine plans, sizes and loads them by this count.
         fields["num_experts"] = "expert_count"
@@ -473,12 +489,11 @@ def layer_size(metadata, arch, name, layers=None):
     return size
 
 
-def real(metadata, key):
-    """The header's float32 at key, as the shortest decimal that is the same
-    float32: the value a release's config.json states, which its converter
-    stored (1e-06, not 9.999999974752427e-07). A value no float32 holds, of
-    a float64 key, as it is."""
-    value = metadata.require(key, float)
+def shortest_float(value):
+    """The shortest decimal that is the same float32 as `value`: the value a
+    release's config.json states, which its converter stored (1e-06, not
+    9.999999974752427e-07). A value no float32 holds, of a float64 key, as it
+    is."""
     for digits in range(1, 10):
         shortest = float(f"{value:.{digits}g}")
         try:
@@ -490,6 +505,12 @@ def real(metadata, key):
         if single == value:
             return shortest
     return value
+
+
+def real(metadata, key):
+    """The header's float32 at key, as the shortest decimal that is the same
+    float32 (shortest_float)."""
+    return shortest_float(metadata.require(key, float))
 
 
 # The router functions of llama_expert_gating_func_type, by its value, as a
@@ -569,6 +590,123 @@ def flint_text_config(metadata, arch):
             layer for layer, rotates in enumerate(rotated) if not rotates
         ],
         "eos_token_id": stops,
+    }
+
+
+def glm5_stop_tokens(metadata):
+    """The tokens that end a GLM-5.3 turn: the header's EOS, EOT and EOM
+    (GLM's <|endoftext|>, <|user|> and <|observation|>), each a control
+    token of the vocabulary once."""
+    tokens = metadata.require("tokenizer.ggml.tokens", list)
+    stops = []
+    for key in ("eos_token_id", "eot_token_id", "eom_token_id"):
+        stop = metadata.require("tokenizer.ggml." + key, int)
+        if not 0 <= stop < len(tokens) or stop in stops:
+            raise ModelError("invalid GGUF metadata: tokenizer.ggml." + key)
+        stops.append(stop)
+    return stops
+
+
+def glm5_text_config(metadata, arch):
+    """What GLM-5.3-Flash's text_config states beyond the sizes every
+    architecture's does, in its release's names, from its header: the dense,
+    routed and shared experts' FFN widths and counts, the experts each token
+    takes and how the router weighs them, the leading dense layers and each
+    layer's FFN, the layers whose KV head marks them the DSA sparse-attention
+    layers (attention.head_count_kv; the rest are KDA recurrent layers), the
+    MLA latents' and queries' ranks and head widths, the indexer's heads, key
+    width, pools and top-k, the KDA heads' count and width, gate floor and
+    convolution's taps (linear_attn_config), the hyper-connection's streams,
+    epsilon and Sinkhorn iterations, the RMS epsilon, the SwiGLU clamp, the
+    MTP layers and the tokens that end a turn. The engine's model check holds
+    each to the family's, and the header to them."""
+    gating = metadata.require(arch + ".expert_gating_func", int)
+    if gating not in EXPERT_GATING_FUNCTIONS:
+        raise ModelError(f"unsupported GGUF expert gating function: {gating}")
+    # The per-block KV head counts mark the DSA layers; the array spans the
+    # header's blocks, the MTP block included, which is never loaded.
+    kv = metadata.require(arch + ".attention.head_count_kv", list)
+    if (
+        len(kv) != metadata.positive(arch + ".block_count")
+        or any(type(heads) is not int for heads in kv)
+        or any(heads < 0 for heads in kv)
+    ):
+        raise ModelError(
+            "missing or invalid GGUF metadata: " + arch + ".attention.head_count_kv"
+        )
+    kv = kv[: loaded_layers(metadata, arch)]
+    dense = dense_layers(metadata, arch)
+    clamps = metadata.require(arch + ".swiglu_clamp_exp", list)
+    if (
+        not clamps
+        or any(type(clamp) is not float for clamp in clamps)
+        or len(set(clamps)) != 1
+    ):
+        raise ModelError(
+            "missing or invalid GGUF metadata: " + arch + ".swiglu_clamp_exp"
+        )
+    return {
+        # The release states the DSA layers' KV heads as its query heads':
+        # their nope MLA shares the latent across the heads, and no uniform
+        # head width at all (head_dim 0).
+        "num_key_value_heads": metadata.positive(arch + ".attention.head_count"),
+        "head_dim": 0,
+        "intermediate_size": metadata.positive(arch + ".feed_forward_length"),
+        "moe_intermediate_size": metadata.positive(
+            arch + ".expert_feed_forward_length"
+        ),
+        "n_routed_experts": metadata.positive(arch + ".expert_count"),
+        "n_shared_experts": metadata.positive(arch + ".expert_shared_count"),
+        "num_experts_per_tok": metadata.positive(arch + ".expert_used_count"),
+        "norm_topk_prob": metadata.require(arch + ".expert_weights_norm", bool),
+        "scoring_func": EXPERT_GATING_FUNCTIONS[gating],
+        "routed_scaling_factor": real(metadata, arch + ".expert_weights_scale"),
+        "n_group": metadata.positive(arch + ".expert_group_count"),
+        "topk_group": metadata.positive(arch + ".expert_group_used_count"),
+        "first_k_dense_replace": dense,
+        "mlp_layer_types": ["dense"] * dense + ["sparse"] * (len(kv) - dense),
+        "layer_types": [
+            "deepseek_sparse_attention" if heads else "linear_attention" for heads in kv
+        ],
+        "linear_attn_config": {
+            "num_heads": metadata.positive(arch + ".attention.head_count"),
+            "head_dim": metadata.positive(arch + ".kda.head_dim"),
+            "gate_lower_bound": real(metadata, arch + ".kda.gate_lower_bound"),
+            "short_conv_kernel_size": metadata.positive(arch + ".ssm.conv_kernel"),
+            "kda_layers": [layer for layer, heads in enumerate(kv) if not heads],
+            "full_attn_layers": [layer for layer, heads in enumerate(kv) if heads],
+        },
+        "kv_lora_rank": metadata.positive(arch + ".attention.kv_lora_rank"),
+        "q_lora_rank": metadata.positive(arch + ".attention.q_lora_rank"),
+        "qk_head_dim": metadata.positive(arch + ".attention.key_length_mla"),
+        "qk_nope_head_dim": metadata.positive(arch + ".attention.key_length_mla"),
+        # The DSA keys take no RoPE (rope.dimension_count 0).
+        "qk_rope_head_dim": metadata.require(arch + ".rope.dimension_count", int),
+        "v_head_dim": metadata.positive(arch + ".attention.value_length_mla"),
+        "mla_use_nope": True,
+        "index_n_heads": metadata.positive(arch + ".attention.indexer.head_count"),
+        "index_head_dim": metadata.positive(arch + ".attention.indexer.key_length"),
+        "index_kpool": metadata.positive(arch + ".attention.indexer.kpool"),
+        "index_topk": metadata.positive(arch + ".attention.indexer.top_k"),
+        "index_share_for_mtp_iteration": metadata.require(
+            arch + ".attention.indexer.index_share_mtp", bool
+        ),
+        "index_kpool_always_select_tail": True,
+        "index_kpool_compress": True,
+        "indexer_rope_interleave": True,
+        "indexer_types": ["full"] * len(kv),
+        "hc_mult": metadata.positive(arch + ".hyper_connection.count"),
+        "hc_eps": real(metadata, arch + ".hyper_connection.epsilon"),
+        "hc_sinkhorn_iters": metadata.positive(
+            arch + ".hyper_connection.sinkhorn_iterations"
+        ),
+        "mhc": True,
+        "num_nextn_predict_layers": metadata.require(
+            arch + ".nextn_predict_layers", int
+        ),
+        "rms_norm_eps": real(metadata, arch + ".attention.layer_norm_rms_epsilon"),
+        "swiglu_limit": shortest_float(clamps[0]),
+        "eos_token_id": glm5_stop_tokens(metadata),
     }
 
 
@@ -853,6 +991,10 @@ class Architecture:
     # Whether its configuration is flat, the text model's at its top, as
     # Flint's is; otherwise under text_config, as Qwen's and Inkling 2's are.
     flat: bool = False
+    # Whether its release's configuration names none of the sizes
+    # model_config derives (num_key_value_heads, num_experts and head_dim),
+    # which its text_config states instead, as GLM-5.3's does.
+    own_size_names: bool = False
 
 
 # The GGUF text architectures Splash serves, by general.architecture.
@@ -860,6 +1002,13 @@ ARCHITECTURES = {
     "qwen35": Architecture("qwen3_5_text", moe=False),
     "qwen35moe": Architecture("qwen3_5_moe_text", moe=True),
     "qwen4exp": Architecture("qwen4_exp_text", moe=True),
+    "glm5-next": Architecture(
+        "glm5_next_text",
+        moe=True,
+        leading_dense=True,
+        text_config=glm5_text_config,
+        own_size_names=True,
+    ),
     "flint": Architecture(
         "flint",
         moe=True,
