@@ -9,6 +9,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/GDN.h"
 #include "metal/abi/GlmKda.h"
+#include "metal/abi/GlmMhc.h"
 #include "metal/abi/MoE.h"
 #include "metal/abi/PagedAttention.h"
 #include "metal/abi/RoPE.h"
