@@ -269,6 +269,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/Kda.cpp \
 	runtime/ops/GlmDsa.cpp \
 	runtime/ops/GlmMhc.cpp \
+	runtime/ops/GlmMla.cpp \
 	runtime/ops/Linear.cpp \
 	runtime/ops/LinearGguf.cpp \
 	runtime/ops/KernelSelection.cpp \
