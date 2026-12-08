@@ -100,12 +100,13 @@ Glm5DsaWeights readDsaMixer(WeightFile &file, const BlockTargetFormat &format, c
   mixer.queryUp = format.projection(file, layout.attentionWidth, layout.qLoraRank, "dsa-query-up");
   mixer.kvLatent = format.projection(file, layout.kvLoraRank, hidden, "dsa-kv-latent");
   mixer.kvLatentNorm = format.norm(file, layout.kvLoraRank, "dsa-kv-latent-norm");
-  // The per-head K and V expansions of the latent, [rows, columns] as the
-  // GGUF's 3d tensors store them (Glm5Gguf::dsaMixerImage).
-  mixer.keysExpand = format.projection(file, layout.kvLoraRank * layout.mlaHeads, layout.qkNopeHeadDimension,
-                                       "dsa-keys-expand");
-  mixer.valuesExpand = format.projection(file, uint64_t{layout.vHeadDimension} * layout.mlaHeads, layout.kvLoraRank,
-                                         "dsa-values-expand");
+  // The per-head K and V expansions of the latent, native Q8_0 rows as the
+  // image holds them (GgufImage.cpp Glm5Gguf::dsaMixerImage, a router's
+  // rows), which glm_mla.metal's absorb and expand run directly.
+  mixer.keysExpand = readFloatProjection(file, layout.kvLoraRank * layout.mlaHeads, layout.qkNopeHeadDimension,
+                                         "dsa-keys-expand");
+  mixer.valuesExpand = readFloatProjection(file, uint64_t{layout.vHeadDimension} * layout.mlaHeads,
+                                           layout.kvLoraRank, "dsa-values-expand");
   mixer.outputProjection = format.projection(file, hidden, layout.attentionWidth, "dsa-output");
   mixer.indexer = readIndexer(file, format, layout);
   return mixer;

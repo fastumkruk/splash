@@ -68,6 +68,11 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{24, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g12_vt", "_kv2_vt"},
     CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt"},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
+    // GLM-5.3-Flash's MLA: one KV head of its kvLoraRank-wide latent, 64
+    // absorbed query heads of it, the sparse split of kernels/shared/
+    // glm_mla.metal over the selected blocks' token-major values.
+    CompiledAttention{64, 1, 512, kv::Reads::SelectedBlocks, false, false, 0, true, 0, "_kv1_g64_d512_vt",
+                      "_kv1_d512_vt"},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head

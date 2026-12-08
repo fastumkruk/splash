@@ -925,8 +925,12 @@ struct Glm5Gguf final {
     b.quantized(p + "attn_q_b.weight", g.attentionWidth, g.qLoraRank);
     b.quantized(p + "attn_kv_a_mqa.weight", g.kvLoraRank, hidden);
     b.floatNorm(p + "attn_kv_a_norm.weight", g.kvLoraRank);
-    b.quantized(p + "attn_k_b.weight", uint64_t{g.kvLoraRank} * g.mlaHeads, g.qkNopeHeadDimension);
-    b.quantized(p + "attn_v_b.weight", uint64_t{g.vHeadDimension} * g.mlaHeads, g.kvLoraRank);
+    // The per-head K and V expansions of the latent as native Q8_0 rows
+    // (glm_mla.metal's absorb and expand run them directly), which load as a
+    // router does (router): the descriptor of the tensor's rows and the rows
+    // as stored, row h * per-head-rows + c.
+    b.router(p + "attn_k_b.weight", uint64_t{g.kvLoraRank} * g.mlaHeads, g.qkNopeHeadDimension);
+    b.router(p + "attn_v_b.weight", uint64_t{g.vHeadDimension} * g.mlaHeads, g.kvLoraRank);
     b.quantized(p + "attn_output.weight", hidden, g.attentionWidth);
     b.quantized(p + "indexer.attn_k.weight", g.indexerHeadDimension, hidden);
     b.floatNorm(p + "indexer.k_norm.weight", g.indexerHeadDimension);
