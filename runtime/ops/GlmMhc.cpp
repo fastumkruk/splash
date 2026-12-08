@@ -25,7 +25,8 @@ void GlmMhc::addFlatten(metal::CommandGraph &graph, metal::MetalBuffer streams,
                         metal::MetalBuffer flat, GlmMhcShape shape, uint32_t rows) {
   requireShape(shape, rows);
   requireBytes(streams, streamBytes(shape, rows), "mHC streams");
-  requireBytes(flat, streamBytes(shape, rows), "mHC flat");
+  // The fn projection's input rows, bf16 (the float projection's input).
+  requireBytes(flat, rows * shape.streams * shape.hidden * sizeof(uint16_t), "mHC flat");
   graph.add("glm_mhc_flatten_norm", {std::move(streams), std::move(flat)},
             GlmMhcFlatParams{rows, shape.streams, shape.hidden}, {rows, 1, 1}, {256, 1, 1});
 }

@@ -268,8 +268,8 @@ inline void includeMixer(QwenTargetGeometry &geometry, const Glm5MixerWeights &m
 // The projections a GLM-5.3-Flash target's mHC mixes dispatch.
 void includeFamilyProjections(QwenTargetGeometry &geometry, const Glm5NextWeights &weights);
 
-// The family's target, whose layers run its KDA, DSA and mHC kernels, lands
-// with them; a build without them refuses it here.
+// The family's target, whose layers run its KDA, DSA and mHC kernels
+// (Glm5NextTarget.cpp).
 [[nodiscard]] std::unique_ptr<QwenTarget> makeQwenTarget(const Glm5NextWeights &weights,
                                                          const QwenTargetGeometry &geometry,
                                                          metal::MetalBackend &backend,

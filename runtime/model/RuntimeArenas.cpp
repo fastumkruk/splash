@@ -1,6 +1,7 @@
 #include "model/RuntimeArenas.hpp"
 
 #include "ops/DraftSelector.hpp"
+#include "ops/Kda.hpp"
 #include "ops/Sampling.hpp"
 
 namespace splash::model {
@@ -197,8 +198,16 @@ uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
 }
 
 uint64_t gdnTapeSlotBytes(const RuntimeGeometry &geometry) noexcept {
-  return uint64_t{geometry.target.stateLayout.layers} *
-         ops::gdnTapeLayerBytes(geometry.target.gdnShape());
+  const uint32_t layers = geometry.target.stateLayout.layers;
+  const QwenTargetGeometry &target = geometry.target;
+  // A KDA family's tape holds a decay row per channel of a value head
+  // (ops/Kda.cpp kdaTapeLayerBytes), wider than the GDN's per-head rows.
+  if (target.kdaGateLowerBound != 0.0F)
+    return uint64_t{layers} *
+           ops::kdaTapeLayerBytes({target.gdnKeyHeads, target.gdnValueHeads, target.gdnHeadDimension,
+                                   target.convolutionDimension, target.packedGdnWidth, target.gdnSigmoidGate,
+                                   target.kdaGateLowerBound});
+  return uint64_t{layers} * ops::gdnTapeLayerBytes(target.gdnShape());
 }
 std::array<uint64_t, decodeTensorCount>
 decodeTensorBytes(const RuntimeGeometry &geometry,

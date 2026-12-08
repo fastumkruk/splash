@@ -46,7 +46,8 @@ struct GlmMhcGateBuffers final {
 class GlmMhc final {
 public:
   // The RMS norm (no weight) of all of a row's stream values, the fn
-  // projection's input: streams x hidden fp32 values per row, in and out.
+  // projection's input: streams x hidden fp32 values in, bf16 out (the float
+  // projection's input rows).
   static void addFlatten(metal::CommandGraph &graph, metal::MetalBuffer streams,
                          metal::MetalBuffer flat, GlmMhcShape shape, uint32_t rows);
   // The rows' gates from the fn projection's rows and the pre-mixed branch

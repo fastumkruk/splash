@@ -22,9 +22,10 @@ constant constexpr uint kMhcRowThreads = 256;
 constant constexpr uint kMhcGateThreads = 128;
 
 // The RMS norm (no weight, kRmsEpsilon) of all of a row's stream values, the
-// projection's input. One threadgroup per row.
+// projection's input, bf16 (the float projection's input rows). One
+// threadgroup per row.
 kernel void glm_mhc_flatten_norm(device const float *streams [[buffer(0)]],
-                                 device float *flat [[buffer(1)]],
+                                 device bfloat *flat [[buffer(1)]],
                                  constant GlmMhcFlatParams &p [[buffer(2)]],
                                  uint row [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]],
@@ -42,7 +43,7 @@ kernel void glm_mhc_flatten_norm(device const float *streams [[buffer(0)]],
     total += reductions[g];
   const float inverse = rsqrt(total / float(width) + kRmsEpsilon);
   for (uint d = tid; d < width; d += kMhcRowThreads)
-    flat[base + d] = streams[base + d] * inverse;
+    flat[base + d] = bfloat(streams[base + d] * inverse);
 }
 
 // The row's gates and its branch input: mixes is the projection's fp32 row

@@ -343,6 +343,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen4ExpTarget.cpp \
 	runtime/model/Flint.cpp \
 	runtime/model/Glm5Next.cpp \
+	runtime/model/Glm5NextTarget.cpp \
 	runtime/model/Inkling2Loop.cpp \
 	runtime/model/Inkling2LoopGguf.cpp \
 	runtime/model/Inkling2LoopSafetensors.cpp \

@@ -1,6 +1,7 @@
 #include "model/Runtime.hpp"
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
 #include "metal/abi/GDN.h"
+#include "metal/abi/GlmKda.h"
 #include "model/RuntimeInstrumentation.hpp"
 #endif
 #include "AwakeClock.hpp"
@@ -21,6 +22,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/Kda.hpp"
 #include "ops/Linear.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/PagedKv.hpp"
@@ -5278,23 +5280,35 @@ std::vector<uint8_t> RuntimeInstrumentation::pendingGdnRows(const Runtime &runti
   if (!impl.geometry.target.stateLayout.layers)
     return {};
   const QwenLaneMetadata &metadata = impl.states.metadata(entry.stateLane);
-  const ops::GdnShape shape = impl.geometry.target.gdnShape();
+  const QwenTargetGeometry &target = impl.geometry.target;
+  const ops::GdnShape shape = target.gdnShape();
   const uint32_t kvWidth = (shape.keyHeads + shape.valueHeads) * shape.headDimension;
+  // A KDA family's tape holds a decay row per channel of a value head beside
+  // the GDN's per-head rows (ops/Kda.cpp kdaTapeLayerBytes).
+  const bool kda = target.kdaGateLowerBound != 0.0F;
+  const uint64_t valueWidth = uint64_t{shape.valueHeads} * shape.headDimension;
   // Each field holds one row after another; the offset and row bytes of each.
   const std::array<std::pair<uint64_t, uint64_t>, 4> fields{{
       {0, uint64_t{shape.convolutionDimension} * 2},
       {gdn_tape_kv_offset(shape.convolutionDimension), uint64_t{kvWidth} * 2},
-      {gdn_tape_decay_offset(shape.convolutionDimension, kvWidth), uint64_t{shape.valueHeads} * 4},
-      {gdn_tape_beta_offset(shape.convolutionDimension, kvWidth, shape.valueHeads),
+      {gdn_tape_decay_offset(shape.convolutionDimension, kvWidth),
+       kda ? valueWidth * 4 : uint64_t{shape.valueHeads} * 4},
+      {kda ? kda_tape_beta_offset(shape.convolutionDimension, kvWidth, shape.valueHeads * shape.headDimension)
+           : gdn_tape_beta_offset(shape.convolutionDimension, kvWidth, shape.valueHeads),
        uint64_t{shape.valueHeads} * 2},
   }};
+  const uint64_t layerBytes =
+      kda ? ops::kdaTapeLayerBytes({shape.keyHeads, shape.valueHeads, shape.headDimension,
+                                    shape.convolutionDimension, shape.packedWidth, shape.sigmoidGate,
+                                    target.kdaGateLowerBound})
+          : ops::gdnTapeLayerBytes(shape);
   // The latest step's slot is the one the lane's next step folds from.
   const uint8_t *slot =
       contents<const uint8_t>(impl.decodeArena->all(DecodeTensor::GdnTape), "GDN tape") +
       impl.decodeArena->gdnTapeSlot(entry.stateLane, metadata.activeParity);
   std::vector<uint8_t> rows;
   for (uint32_t layer = 0; layer < impl.geometry.target.stateLayout.layers; ++layer) {
-    const uint8_t *tape = slot + layer * ops::gdnTapeLayerBytes(shape);
+    const uint8_t *tape = slot + layer * layerBytes;
     for (const auto &[offset, rowBytes] : fields)
       for (uint32_t path = metadata.pendingPath; path; path &= path - 1) {
         const uint8_t *row = tape + offset + std::countr_zero(path) * rowBytes;

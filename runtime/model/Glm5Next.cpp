@@ -246,15 +246,4 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Glm5NextWeight
   }
 }
 
-// GLM-5.3-Flash's target runs its KDA, DSA and mHC kernels, which land with
-// the GLM build stage that adds them; a build without them refuses it here.
-std::unique_ptr<QwenTarget> makeQwenTarget(const Glm5NextWeights &, const QwenTargetGeometry &, metal::MetalBackend &,
-                                           const ops::ExecutionPlans &, uint32_t) {
-  throw std::invalid_argument("GLM-5.3-Flash's target kernels (KDA, DSA and mHC) are not in this build");
-}
-
-QwenTargetScratchBytes qwenTargetScratchBytes(const Glm5NextLayout &, const QwenTargetGeometry &, uint32_t, uint64_t) {
-  throw std::invalid_argument("GLM-5.3-Flash's target kernels (KDA, DSA and mHC) are not in this build");
-}
-
 } // namespace splash::model
