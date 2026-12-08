@@ -57,17 +57,21 @@ inline constexpr std::array kCompiledMoeRoutings{
     // expert, and SwiGLU softcapped at 4 (gate) and 25 (up).
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_EXPERT_SLOTS, "_sigmoid_biased_s0", "_s0",
                        true, 4, 25, "_softcap4_25"},
+    // GLM-5.3-Flash's: the biased sigmoid selection, and an ungated shared
+    // expert of one routed expert's width, SwiGLU softcapped at 10.
+    CompiledMoeRouting{MoeRouter::SigmoidNormalized, 1, false, SPLASH_MOE_WIDE_EXPERT_SLOTS, "_sigmoid_biased_s1",
+                       "_s1", true, 10, 10, "_softcap10_10"},
 };
 
-// A biased selection is the sigmoid router's, of a block without a shared
-// expert (moe_route_select_f32_sigmoid_biased_s0).
+// A biased selection is the sigmoid router's, of a block whose shared expert
+// is ungated or absent (moe_route_select_f32_sigmoid_biased_s0, _s1).
 static_assert(std::ranges::all_of(kCompiledMoeRoutings,
                                   [](const CompiledMoeRouting &compiled) {
                                     return !compiled.selectionBias ||
                                            (compiled.router == MoeRouter::SigmoidNormalized &&
-                                            !compiled.sharedSlices && !compiled.sharedGate);
+                                            !compiled.sharedGate);
                                   }),
-              "a biased selection is a sigmoid router's without a shared expert");
+              "a biased selection is a sigmoid router's without a gated shared expert");
 
 // The shared expert is sharedSlices experts every row visits after its
 // routed ones, ids experts to experts + sharedSlices - 1: each has the

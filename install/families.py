@@ -26,7 +26,7 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
+from server.chat_format import FLINT, GLM, INKLING2, QWEN, ChatFormat
 from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
@@ -50,6 +50,9 @@ FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
+# What GLM-5.3-Flash's GGUF release states (general.sampling.temp, top_p; it
+# states no top_k): temperature 1.0, top_p 0.95 over every token.
+GLM_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=0)
 
 
 @dataclass(frozen=True)
@@ -115,6 +118,14 @@ FAMILIES = (
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),
+    # It has no vision tower.
+    ModelFamily(
+        "GLM-5.3-Flash",
+        "incoai/GLM-5.3-Flash-DFlash2",
+        GLM,
+        GLM_SAMPLING,
+        vision=False,
+    ),
     # Its vision tower is its release's and its MLX conversions' own, and an
     # inkling2v projector beside its GGUFs: Unsloth publishes it in BF16, F16
     # and F32, ggml-org in BF16 and Q8_0.

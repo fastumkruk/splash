@@ -660,6 +660,8 @@ def glm5_text_config(metadata, arch):
         "num_experts_per_tok": metadata.positive(arch + ".expert_used_count"),
         "norm_topk_prob": metadata.require(arch + ".expert_weights_norm", bool),
         "scoring_func": EXPERT_GATING_FUNCTIONS[gating],
+        "topk_method": "noaux_tc",
+        "hidden_act": "silu",
         "routed_scaling_factor": real(metadata, arch + ".expert_weights_scale"),
         "n_group": metadata.positive(arch + ".expert_group_count"),
         "topk_group": metadata.positive(arch + ".expert_group_used_count"),

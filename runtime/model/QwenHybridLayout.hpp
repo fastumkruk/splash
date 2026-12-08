@@ -77,6 +77,11 @@ struct QwenTargetDimensions {
   // (safetensors::normStorage, where each family's measurement is stated).
   // Every family states it (model::kFamilies).
   float attentionNormMean = 0.0F;
+  // The RMS norm epsilon of its checkpoints' norms, where it differs from the
+  // kernels' compile-time one (rms_inverse.h kRmsEpsilon): GLM-5.3-Flash's
+  // norms take 1e-5, and the kernels' 1e-6 moves a row by less than bf16
+  // rounds it to. Every check of a config's or a GGUF's epsilon reads it.
+  float rmsNormEpsilon = SPLASH_RMS_EPSILON;
   // The rotated dimension pairs of each attention head and their RoPE base.
   uint32_t rotaryPairs = 0;
   float rotaryTheta = 0.0F;
@@ -184,6 +189,27 @@ struct QwenTargetDimensions {
   uint32_t pleHeadsPerNgram = 0;
   uint32_t pleHeadDimension = 0;
   uint32_t pleConvolutionTaps = 0;
+  // GLM-5.3-Flash's MLA attention (model/Glm5Next.hpp), whose DSA layers hold
+  // no per-head K and V: a KV page holds the kvLoraRank-wide latent they both
+  // compress to (its one physical KV head of that width is attentionKvHeads
+  // and attentionHeadDimension), and a layer's q comes of a qLoraRank-wide
+  // LoRA. mlaHeads are the logical heads its config's num_key_value_heads
+  // states, each of qkNopeHeadDimension queries and keys and vHeadDimension
+  // values, without RoPE (qk_rope_head_dim is zero).
+  uint32_t mlaHeads = 0;
+  uint32_t qLoraRank = 0;
+  uint32_t kvLoraRank = 0;
+  uint32_t qkNopeHeadDimension = 0;
+  uint32_t vHeadDimension = 0;
+  // GLM-5.3-Flash's KDA forget and output gates' pre-sigmoid floor
+  // (kda.gate_lower_bound). Zero: the GDN's gates take no floor.
+  float kdaGateLowerBound = 0.0F;
+  // GLM-5.3-Flash's hyper-connections (mHC): a mix projects all streams to
+  // mhcMixDimension coefficients, normalized by hyperSinkhornIterations
+  // Sinkhorn iterations. Zero: the Qwen4 architecture's low-rank gate
+  // (hyperRank).
+  uint32_t mhcMixDimension = 0;
+  uint32_t hyperSinkhornIterations = 0;
   // The activations its plans take where a start gives no --activations (ModelDescriptor::activations): auto's,
   // rounded to int8 where an int8-activation path takes them (ops::Int8Activations), unless the family's default is
   // bf16 because those paths gain it little.
@@ -254,6 +280,9 @@ struct QwenTargetDimensions {
   [[nodiscard]] constexpr bool hyperConnected() const noexcept { return hyperConnections != 0; }
   // Whether each full-attention layer has a QSA indexer.
   [[nodiscard]] constexpr bool hasIndexer() const noexcept { return indexerHeads != 0; }
+  // Whether its attention is GLM-5.3-Flash's MLA: a KV page holds the
+  // kvLoraRank-wide latent rather than per-head K and V (kvLayout).
+  [[nodiscard]] constexpr bool mla() const noexcept { return kvLoraRank != 0; }
   [[nodiscard]] constexpr uint32_t streamWidth() const noexcept { return hyperConnections * hiddenSize; }
   [[nodiscard]] constexpr uint32_t pleHeads() const noexcept {
     return pleNgram ? (pleNgram - 1) * pleHeadsPerNgram : 0;

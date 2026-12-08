@@ -333,6 +333,21 @@ std::optional<SizeDifference> sizeDifference(NSDictionary *text, const Inkling2L
                          {"head_dim", target.attentionHeadDimension}});
 }
 
+// GLM-5.3-Flash's sizes: its DSA layers' KV heads as the logical heads its
+// nope MLA's latent expands through (num_key_value_heads), and no uniform
+// head width at all (head_dim 0), as its release states them.
+std::optional<SizeDifference> sizeDifference(NSDictionary *text, const Glm5NextLayout &target,
+                                             TargetSource source) {
+  return sizeDifference(text, target.family, source,
+                        {{"hidden_size", target.hiddenSize},
+                         {"num_hidden_layers", target.layers},
+                         {"vocab_size", target.vocabularySize},
+                         {"max_position_embeddings", target.nativeContextTokens},
+                         {"num_attention_heads", target.attentionQueryHeads},
+                         {"num_key_value_heads", target.mlaHeads},
+                         {"head_dim", 0.0}});
+}
+
 // The target's text configuration, of its family (describeSourceModel), whose
 // sizes it holds (sizeDifference). A safetensors target's config.json also
 // holds the rest of what the kernels compute; a GGUF's is what the installer
@@ -553,6 +568,110 @@ void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, Ta
     if (text[@(key)]) requireBooleans(text, "text config", {{key, expected}});
 }
 
+// GLM-5.3-Flash's text configuration, in its config.json's text_config (its
+// release's, or the one the installer derives from its GGUF, whose metadata
+// its plan checks, ggufTargetPlan): the sizes (sizeDifference), then the rest
+// as the layout's values make them: its FFNs (dense on the leading
+// first_k_dense_replace layers, sparse after), its MoE's routing (a biased
+// sigmoid selection of topk_method noaux_tc, an ungated shared expert), its
+// MLA (the LoRA ranks and per-head widths, no RoPE), its DSA indexer, its
+// KDA (linear_attn_config), its mHC hyper-connections, its layers' and FFNs'
+// kinds and its stop tokens. Its RMS epsilon and mHC epsilon are held as the
+// layout's F32 values, the nearest F32 of the config's.
+void validateTextConfig(NSDictionary *text, const Glm5NextLayout &target, TargetSource source) {
+  const std::string_view name = sourceName(source);
+  if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
+  requireNumbers(text, name, "text config",
+                 {{"intermediate_size", target.intermediateSize},
+                  {"moe_intermediate_size", target.expertIntermediateSize},
+                  {"n_routed_experts", target.experts},
+                  {"n_shared_experts", target.sharedExpertSlices},
+                  {"num_experts_per_tok", target.expertsPerToken},
+                  {"first_k_dense_replace", target.leadingDenseLayers},
+                  {"num_nextn_predict_layers", 1},
+                  {"q_lora_rank", target.qLoraRank},
+                  {"kv_lora_rank", target.kvLoraRank},
+                  {"qk_head_dim", target.qkNopeHeadDimension},
+                  {"qk_nope_head_dim", target.qkNopeHeadDimension},
+                  {"qk_rope_head_dim", 2 * target.rotaryPairs},
+                  {"v_head_dim", target.vHeadDimension},
+                  {"index_n_heads", target.indexerHeads},
+                  {"index_head_dim", target.indexerHeadDimension},
+                  {"index_kpool", target.indexerBlockTokens},
+                  {"index_topk", target.indexerTokens()},
+                  {"hc_mult", target.hyperConnections},
+                  {"hc_sinkhorn_iters", target.hyperSinkhornIterations},
+                  {"n_group", 1},
+                  {"topk_group", 1},
+                  {"swiglu_limit", double(target.expertGateSoftcap)},
+                  {"routed_scaling_factor", double(target.expertRoutedScale)}});
+  requireBooleans(text, "text config",
+                  {{"mla_use_nope", true},
+                   {"index_share_for_mtp_iteration", true},
+                   {"index_kpool_always_select_tail", true},
+                   {"index_kpool_compress", true},
+                   {"indexer_rope_interleave", true},
+                   {"norm_topk_prob", true},
+                   {"mhc", true}});
+  // Neither tied embeddings nor attention biases, which a config may not
+  // state (the installer's derived config states neither).
+  requireStatedBooleans(text, "text config",
+                        {{"tie_word_embeddings", false}, {"attention_bias", false}});
+  requireEqual(requireString(text, @"scoring_func", "text config scoring_func"),
+               target.moeRouter == ops::MoeRouter::SigmoidNormalized ? "sigmoid" : "softmax", name,
+               "text config scoring_func");
+  requireEqual(requireString(text, @"topk_method", "text config topk_method"), "noaux_tc", name,
+               "text config topk_method");
+  requireEqual(requireString(text, @"hidden_act", "text config hidden_act"), "silu", name,
+               "text config hidden_act");
+  // The F32 checks: the RMS epsilon and the mHC's (the layout's nearest F32 of
+  // the config's).
+  for (const auto &[key, expected] : {std::pair{"rms_norm_eps", target.rmsNormEpsilon},
+                                      std::pair{"hc_eps", float(1e-6)}}) {
+    if (!text[@(key)]) continue;
+    const std::string label = std::string("text config ") + key;
+    NSNumber *number = requireNumber(text[@(key)], label);
+    if (number.floatValue != expected)
+      throw std::invalid_argument(label + " mismatch: " + std::string(name) + " " + number.description.UTF8String +
+                                  ", runtime " + @(expected).description.UTF8String);
+  }
+  // Its layers' kinds: KDA but every fullAttentionPeriod-th, which runs its
+  // DSA attention; its FFNs, dense on the leading layers; its indexers, all
+  // full; and its stop tokens.
+  requireLayerTypes(requireArray(text, @"layer_types", "text config layer_types"), target.layers,
+                    [&target](uint32_t layer) {
+                      return target.isFullAttentionLayer(layer) ? @"deepseek_sparse_attention" : @"linear_attention";
+                    },
+                    name, "text config layer_types");
+  requireLayerTypes(requireArray(text, @"mlp_layer_types", "text config mlp_layer_types"), target.layers,
+                    [&target](uint32_t layer) { return layer < target.leadingDenseLayers ? @"dense" : @"sparse"; },
+                    name, "text config mlp_layer_types");
+  requireLayerTypes(requireArray(text, @"indexer_types", "text config indexer_types"), target.layers,
+                    [](uint32_t) { return @"full"; }, name, "text config indexer_types");
+  requireWholes(requireArray(text, @"eos_token_id", "text config eos_token_id"), target.stopTokens.tokens(), name,
+                "text config eos_token_id");
+  // Its KDA: the heads' count and width, the convolution's taps, the KDA and
+  // DSA layers' ids and the gates' floor (held above).
+  NSDictionary *kda = requireObject(text, @"linear_attn_config", "text config linear_attn_config");
+  requireNumbers(kda, name, "text config linear_attn_config",
+                 {{"num_heads", target.gdnValueHeads},
+                  {"head_dim", target.gdnHeadDimension},
+                  {"short_conv_kernel_size", kGdnConvolutionTaps}});
+  const std::string kdaLabel = "text config linear_attn_config";
+  NSNumber *floor = requireNumber(kda[@"gate_lower_bound"], kdaLabel + " gate_lower_bound");
+  if (floor.floatValue != target.kdaGateLowerBound)
+    throw std::invalid_argument(kdaLabel + " gate_lower_bound mismatch: " + std::string(name) + " " +
+                                floor.description.UTF8String + ", runtime " +
+                                @(target.kdaGateLowerBound).description.UTF8String);
+  std::vector<uint32_t> kdaLayers, dsaLayers;
+  for (uint32_t layer = 0; layer < target.layers; ++layer)
+    (target.isFullAttentionLayer(layer) ? dsaLayers : kdaLayers).push_back(layer);
+  requireWholes(requireArray(kda, @"kda_layers", "text config linear_attn_config kda_layers"), kdaLayers, name,
+                kdaLabel + " kda_layers");
+  requireWholes(requireArray(kda, @"full_attn_layers", "text config linear_attn_config full_attn_layers"), dsaLayers,
+                name, kdaLabel + " full_attn_layers");
+}
+
 // The mask token a DFlash2 draft of a family whose drafts choose theirs
 // names (dflash_config.mask_token_id), which must be one of the target's
 // reserved tokens; readDraftLayout then holds the draft to it.
@@ -590,6 +709,28 @@ uint32_t ggufRoutedExperts(NSDictionary *text, const QwenHybridLayout &target) {
   uint32_t fewest = routerTile;
   while (fewest < target.experts && !served(fewest)) fewest += routerTile;
   throw unsupportedModel("text config num_experts: GGUF " + std::to_string(experts) + ", " +
+                         std::string(target.family) + " a multiple of " + std::to_string(routerTile) + " from " +
+                         std::to_string(fewest) + " to " + std::to_string(target.experts));
+}
+
+// GLM-5.3-Flash's routed experts of a GGUF target: its header's expert_count,
+// which the installer derives into the config's n_routed_experts (gguf.py
+// glm5_text_config), fewer than the family's in a pruned release, as
+// ggufRoutedExperts holds the other families' num_experts.
+uint32_t ggufRoutedExperts(NSDictionary *text, const Glm5NextLayout &target) {
+  if (!text[@"n_routed_experts"]) return target.experts;
+  constexpr uint32_t routerTile = 8;
+  const auto served = [&](uint32_t experts) {
+    ops::MoeShape shape = target.moeBlockShape();
+    shape.experts = experts;
+    return experts <= target.experts && experts % routerTile == 0 && shape.valid();
+  };
+  const uint32_t experts = requireWhole(text[@"n_routed_experts"], "text config n_routed_experts");
+  if (served(experts)) return experts;
+  // The refusal names the counts served, from the fewest to the family's.
+  uint32_t fewest = routerTile;
+  while (fewest < target.experts && !served(fewest)) fewest += routerTile;
+  throw unsupportedModel("text config n_routed_experts: GGUF " + std::to_string(experts) + ", " +
                          std::string(target.family) + " a multiple of " + std::to_string(routerTile) + " from " +
                          std::to_string(fewest) + " to " + std::to_string(target.experts));
 }
@@ -744,8 +885,15 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                  {{"hidden_size", target.hiddenSize},
                   {"vocab_size", target.vocabularySize},
                   {"head_dim", SPLASH_DRAFT_HEAD_DIMENSION},
-                  {"sliding_window", ExecutionLimits::draftContextTokens},
-                  {"rms_norm_eps", SPLASH_RMS_EPSILON}});
+                  {"sliding_window", ExecutionLimits::draftContextTokens}});
+  // The checkpoint's RMS epsilon is its target's, compared as the F32 the
+  // kernels take (QwenTargetDimensions::rmsNormEpsilon): GLM's drafts state
+  // its 1e-5, which an F64 comparison would tell from its nearest F32.
+  NSNumber *epsilon = requireNumber(draft[@"rms_norm_eps"], "draft config rms_norm_eps");
+  if (epsilon.floatValue != target.rmsNormEpsilon)
+    throw std::invalid_argument("draft config rms_norm_eps mismatch: checkpoint " +
+                                std::string(epsilon.description.UTF8String) + ", runtime " +
+                                std::string(@(target.rmsNormEpsilon).description.UTF8String));
   // Its attention heads, a pair the kernels are built for (draftLayout
   // refuses another), and whether its block rows attend causally
   // (is_causal): RadixArk's Qwen4-35B-A3B draft's do, the incoai drafts'

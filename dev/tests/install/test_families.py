@@ -68,6 +68,14 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
+    "GLM-5.3-Flash": {
+        "--language-only",
+        "--ple-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--loop-adapter",
+        "--max-image-pixels",
+    },
 }
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
@@ -77,6 +85,7 @@ CONTEXT = {
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
+    "GLM-5.3-Flash": (1048576, 1048576),
 }
 
 

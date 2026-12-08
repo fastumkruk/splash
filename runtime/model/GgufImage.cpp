@@ -384,6 +384,21 @@ public:
                   Conversion::NarrowToBfloat16);
   }
 
+  // GLM-5.3-Flash's KDA convolutions: the q, k and v conv1d taps as three
+  // tensors of channels / 3 channels each, gathered in packed q|k|v order as
+  // the GDN's one convolution tensor holds them, as the exact bf16 values the
+  // kernels read.
+  void convolutions(const std::string &q, const std::string &k, const std::string &v) {
+    const uint32_t channels = geometry_.convolutionDimension / 3;
+    std::vector<TensorRows> sources;
+    for (const std::string &name : {q, k, v}) {
+      const GgufTensor *tensor = floatVector(name, uint64_t{channels} * kGdnConvolutionTaps);
+      if (!tensor) return;
+      sources.push_back(tensorRows(*tensor, channels, tensor->bytes / channels));
+    }
+    image_.gather(sources, Conversion::NarrowToBfloat16);
+  }
+
   // A per value head F32 vector in grouped head order: as stored, or as the
   // exact bf16 values the kernels read.
   void headVector(const std::string &name, Conversion conversion) {
@@ -857,13 +872,156 @@ struct FlintGguf final {
                      std::vector<Image> &) {}
 };
 
+// GLM-5.3-Flash's GGUFs (general.architecture glm5-next): a layer mixes its
+// hyper-connection streams (mHC) before its mixer, which is the DSA attention
+// of an MLA with a sparse indexer every fullAttentionPeriod layers and the
+// KDA linear attention elsewhere.
+struct Glm5Gguf final {
+  static constexpr std::string_view architecture = "glm5-next";
+  // llama.cpp's expert_gating_func of each router
+  // (LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID).
+  static constexpr uint64_t kSoftmaxGating = 1, kSigmoidGating = 2;
+
+  // One mHC mix (Glm5Next.hpp Glm5MhcWeights): its projection of the streams
+  // to the mix coefficients (a small projection), the coefficients' F32 base
+  // and the F32 scales of the mix's three coefficient kinds.
+  static void mhcImage(Builder &b, const QwenTargetDimensions &g, const std::string &stem) {
+    b.smallProjection(stem + "_fn.weight", g.mhcMixDimension, g.streamWidth());
+    b.floatValues(stem + "_base.weight", g.mhcMixDimension);
+    b.floatValues(stem + "_scale.weight", 3);
+  }
+
+  // A KDA layer's mixer (Glm5KdaWeights): the q, k and v projections, their
+  // three convolutions, the low-rank forget and output gates, beta, the decay
+  // and time bias, the gated norm of a head and the output projection.
+  static void kdaMixerImage(Builder &b, const QwenTargetDimensions &g, const std::string &p) {
+    const uint64_t hidden = g.hiddenSize, width = uint64_t{g.gdnValueHeads} * g.gdnHeadDimension,
+                   rank = g.gdnHeadDimension;
+    b.quantized(p + "attn_q.weight", width, hidden);
+    b.quantized(p + "attn_k.weight", width, hidden);
+    b.quantized(p + "attn_v.weight", width, hidden);
+    b.convolutions(p + "ssm_conv1d_q.weight", p + "ssm_conv1d_k.weight", p + "ssm_conv1d_v.weight");
+    b.quantized(p + "ssm_f_a.weight", rank, hidden);
+    b.quantized(p + "ssm_f_b.weight", width, rank);
+    b.quantized(p + "ssm_g_a.weight", rank, hidden);
+    b.quantized(p + "ssm_g_b.weight", width, rank);
+    b.quantized(p + "ssm_beta.weight", g.gdnValueHeads, hidden);
+    b.floatValues(p + "ssm_a", g.gdnValueHeads);
+    b.floatValues(p + "ssm_dt.bias", width);
+    b.floatNorm(p + "ssm_norm.weight", g.gdnHeadDimension);
+    b.quantized(p + "attn_output.weight", hidden, width);
+  }
+
+  // A DSA layer's attention (Glm5DsaWeights): the q LoRA, the latent KV
+  // projection and their norms, the per-head K and V expansions of the
+  // latent as the GGUF's 3d tensors store them ([rows, columns]), the output
+  // projection, and the DSA indexer (Glm5IndexerWeights): its key projection
+  // and the LayerNorm over a pooled key, its query projection of the q LoRA,
+  // its F32 score projection and the k-pool compressor.
+  static void dsaMixerImage(Builder &b, const QwenTargetDimensions &g, const std::string &p) {
+    const uint64_t hidden = g.hiddenSize;
+    b.quantized(p + "attn_q_a.weight", g.qLoraRank, hidden);
+    b.floatNorm(p + "attn_q_a_norm.weight", g.qLoraRank);
+    b.quantized(p + "attn_q_b.weight", g.attentionWidth, g.qLoraRank);
+    b.quantized(p + "attn_kv_a_mqa.weight", g.kvLoraRank, hidden);
+    b.floatNorm(p + "attn_kv_a_norm.weight", g.kvLoraRank);
+    b.quantized(p + "attn_k_b.weight", uint64_t{g.kvLoraRank} * g.mlaHeads, g.qkNopeHeadDimension);
+    b.quantized(p + "attn_v_b.weight", uint64_t{g.vHeadDimension} * g.mlaHeads, g.kvLoraRank);
+    b.quantized(p + "attn_output.weight", hidden, g.attentionWidth);
+    b.quantized(p + "indexer.attn_k.weight", g.indexerHeadDimension, hidden);
+    b.floatNorm(p + "indexer.k_norm.weight", g.indexerHeadDimension);
+    b.floatValues(p + "indexer.k_norm.bias", g.indexerHeadDimension);
+    b.quantized(p + "indexer.attn_q_b.weight", uint64_t{g.indexerHeads} * g.indexerHeadDimension,
+                g.qLoraRank);
+    b.floatTensor(p + "indexer.proj.weight", g.indexerHeads, hidden);
+    b.quantized(p + "indexer_compressor_gate.weight", g.indexerHeadDimension, hidden);
+    b.floatTensor(p + "indexer_compressor_ape.weight", g.indexerBlockTokens, g.indexerHeadDimension);
+  }
+
+  // A layer's FFN: the hybrid's (ffnImage) and, where a biased selection
+  // ranks its experts, the selection bias (Glm5Next.hpp, ops::BlockMoeWeights).
+  static void ffnImageWithBias(Builder &b, const QwenTargetDimensions &g, const std::string &p,
+                               uint32_t index) {
+    ffnImage(b, g, p, index);
+    if (g.expertSelectionBias && g.isMoeLayer(index)) b.floatValues(p + "exp_probs_b.bias", g.experts);
+  }
+
+  // Its arrays: each layer's KV head count, which marks the DSA layers (the
+  // array spans the header's blocks, the MTP block's included), and each
+  // layer's SwiGLU clamps of the experts' gate and up.
+  template <class Expect, class ExpectFloat, class ExpectArray>
+  static void metadata(const Expect &expect, const ExpectFloat &expectFloat, const ExpectArray &expectArray,
+                       const QwenTargetDimensions &g) {
+    expect("attention.key_length_mla", g.qkNopeHeadDimension);
+    expect("attention.value_length_mla", g.vHeadDimension);
+    expect("attention.kv_lora_rank", g.kvLoraRank);
+    expect("attention.q_lora_rank", g.qLoraRank);
+    expect("attention.indexer.head_count", g.indexerHeads);
+    expect("attention.indexer.key_length", g.indexerHeadDimension);
+    expect("attention.indexer.top_k", g.indexerTokens());
+    expect("attention.indexer.kpool", g.indexerBlockTokens);
+    expect("attention.indexer.index_share_mtp", 1);
+    expectFloat("attention.layer_norm_epsilon", 1e-6);
+    expect("kda.head_dim", g.gdnHeadDimension);
+    expectFloat("kda.gate_lower_bound", double(g.kdaGateLowerBound));
+    expect("hyper_connection.count", g.hyperConnections);
+    expect("hyper_connection.sinkhorn_iterations", g.hyperSinkhornIterations);
+    expectFloat("hyper_connection.epsilon", 1e-6);
+    expect("leading_dense_block_count", g.leadingDenseLayers);
+    expect("feed_forward_length", g.intermediateSize);
+    expect("expert_shared_count", g.sharedExpertSlices);
+    expect("expert_gating_func", g.moeRouter == ops::MoeRouter::SigmoidNormalized ? kSigmoidGating
+                                                                                  : kSoftmaxGating);
+    expect("expert_weights_norm", 1);
+    expectFloat("expert_weights_scale", double(g.expertRoutedScale));
+    expect("expert_group_count", 1);
+    expect("expert_group_used_count", 1);
+    expect("context_length", g.nativeContextTokens);
+    expect("vocab_size", g.vocabularySize);
+    expect("ssm.conv_kernel", kGdnConvolutionTaps);
+    // Each layer's KV heads: one at a DSA layer (and the MTP block), none at
+    // a KDA layer.
+    expectArray("attention.head_count_kv", [&g](std::span<const double> kv) {
+      bool matches = kv.size() == g.layers + 1;
+      for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+        matches = kv[layer] == double(g.isFullAttentionLayer(layer) ? g.attentionKvHeads : 0);
+      return matches && kv[g.layers] == double(g.attentionKvHeads);
+    });
+    // The SwiGLU clamps, per layer the experts' gate and up softcaps (the MTP
+    // block's included, as head_count_kv above).
+    const auto clamps = [&g](std::span<const double> values) {
+      bool matches = values.size() == g.layers + 1;
+      for (const double value : values) matches = matches && value == double(g.expertGateSoftcap);
+      return matches;
+    };
+    expectArray("swiglu_clamp_exp", clamps);
+    expectArray("swiglu_clamp_shexp", clamps);
+  }
+
+  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+    const std::string p = prefix(index);
+    mhcImage(b, g, p + "hc_attn");
+    b.floatNorm(p + "attn_norm.weight", g.hiddenSize);
+    if (g.isFullAttentionLayer(index)) dsaMixerImage(b, g, p);
+    else kdaMixerImage(b, g, p);
+    mhcImage(b, g, p + "hc_ffn");
+    b.floatNorm(p + "ffn_norm.weight", g.hiddenSize);
+    ffnImageWithBias(b, g, p, index);
+  }
+  static void head(Builder &b, const QwenTargetDimensions &g) { b.floatNorm("output_norm.weight", g.hiddenSize); }
+  static void tables(const GgufFile &, const QwenTargetDimensions &, PlanOptions, Problems &,
+                     std::vector<Image> &) {}
+};
+
 // Calls `use` with what the GGUFs of `architecture` hold: the Qwen4
-// architecture's (Qwen4ExpGguf), Flint's (FlintGguf) or the Qwen3.5 hybrid's
-// (HybridGguf). Another architecture is refused, so a layout without a family
-// here fails by name rather than planning as the hybrid.
+// architecture's (Qwen4ExpGguf), Flint's (FlintGguf), GLM-5.3-Flash's
+// (Glm5Gguf) or the Qwen3.5 hybrid's (HybridGguf). Another architecture is
+// refused, so a layout without a family here fails by name rather than
+// planning as the hybrid.
 template <class Use> decltype(auto) withFamily(std::string_view architecture, Use &&use) {
   if (architecture == Qwen4ExpGguf::architecture) return use(Qwen4ExpGguf{});
   if (architecture == FlintGguf::architecture) return use(FlintGguf{});
+  if (architecture == Glm5Gguf::architecture) return use(Glm5Gguf{});
   if (std::ranges::find(HybridGguf::architectures, architecture) == HybridGguf::architectures.end())
     throw GgufError("no GGUF family plans architecture " + std::string(architecture));
   return use(HybridGguf{});
@@ -1218,8 +1376,10 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   const auto expectArray = [&](const char *key, const auto &matches) { check.expectArray(key, matches); };
   expect("block_count", geometry.layers + metadata.unsignedValue(arch + ".nextn_predict_layers").value_or(0));
   expect("embedding_length", geometry.hiddenSize);
-  expect("attention.head_count", geometry.attentionWidth / geometry.attentionHeadDimension);
-  expect("attention.head_count_kv", geometry.attentionKvHeads);
+  expect("attention.head_count", geometry.attentionQueryHeads);
+  // An MLA's header states each layer's KV heads instead, which the family's
+  // metadata checks (Glm5Gguf's head_count_kv array).
+  if (!geometry.mla()) expect("attention.head_count_kv", geometry.attentionKvHeads);
   expect("attention.key_length", geometry.attentionHeadDimension);
   expect("attention.value_length", geometry.attentionHeadDimension);
   // A GGUF whose RoPE rotates whole heads (Flint's) need not state the
@@ -1227,11 +1387,15 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   if (2 * geometry.rotaryPairs != geometry.attentionHeadDimension ||
       metadata.unsignedValue(arch + ".rope.dimension_count"))
     expect("rope.dimension_count", 2ull * geometry.rotaryPairs);
-  expectFloat("rope.freq_base", geometry.rotaryTheta);
-  expectFloat("attention.layer_norm_rms_epsilon", SPLASH_RMS_EPSILON);
+  // A target without RoPE (GLM's) states no base unless the header does.
+  if (geometry.rotaryTheta != 0.0F || metadata.floatValue(arch + ".rope.freq_base"))
+    expectFloat("rope.freq_base", geometry.rotaryTheta);
+  expectFloat("attention.layer_norm_rms_epsilon", double(geometry.rmsNormEpsilon));
   if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type"); scaling && *scaling != "none")
     check.mismatch("rope.scaling.type " + *scaling + " (expected none)");
-  if (geometry.gdnLayerCount()) {
+  // The GDN metadata of the hybrid's linear attention, which an MLA's KDA
+  // does not state (Glm5Gguf's metadata checks its kda keys instead).
+  if (geometry.gdnLayerCount() && !geometry.mla()) {
     expect("full_attention_interval", geometry.fullAttentionPeriod);
     expect("ssm.conv_kernel", kGdnConvolutionTaps);
     expect("ssm.group_count", geometry.gdnKeyHeads);
@@ -1273,7 +1437,7 @@ void MetadataCheck::expect(std::string_view key, uint64_t value) {
 // A float equal to value up to its F32 rounding.
 void MetadataCheck::expectFloat(std::string_view key, double value) {
   const std::optional<double> found = file_.metadata().floatValue(prefix_ + std::string(key));
-  if (found && std::abs(*found - value) <= value * 1e-6) return;
+  if (found && std::abs(*found - value) <= std::abs(value) * 1e-6) return;
   std::ostringstream text;
   text << key << ' ';
   if (found) text << *found;

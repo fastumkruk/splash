@@ -145,6 +145,8 @@ class Glm5GgufTests(unittest.TestCase):
                 "num_experts_per_tok",
                 "norm_topk_prob",
                 "scoring_func",
+                "topk_method",
+                "hidden_act",
                 "routed_scaling_factor",
                 "n_group",
                 "topk_group",
