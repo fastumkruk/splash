@@ -883,10 +883,11 @@ struct Glm5Gguf final {
   static constexpr uint64_t kSoftmaxGating = 1, kSigmoidGating = 2;
 
   // One mHC mix (Glm5Next.hpp Glm5MhcWeights): its projection of the streams
-  // to the mix coefficients (a small projection), the coefficients' F32 base
-  // and the F32 scales of the mix's three coefficient kinds.
+  // to the mix coefficients as native rows, which the float projection runs
+  // in fp32 as a router's (GlmMhc's gates read them fp32), the coefficients'
+  // F32 base and the F32 scales of the mix's three coefficient kinds.
   static void mhcImage(Builder &b, const QwenTargetDimensions &g, const std::string &stem) {
-    b.smallProjection(stem + "_fn.weight", g.mhcMixDimension, g.streamWidth());
+    b.router(stem + "_fn.weight", g.mhcMixDimension, g.streamWidth());
     b.floatValues(stem + "_base.weight", g.mhcMixDimension);
     b.floatValues(stem + "_scale.weight", 3);
   }
@@ -932,13 +933,16 @@ struct Glm5Gguf final {
     b.router(p + "attn_k_b.weight", uint64_t{g.kvLoraRank} * g.mlaHeads, g.qkNopeHeadDimension);
     b.router(p + "attn_v_b.weight", uint64_t{g.vHeadDimension} * g.mlaHeads, g.kvLoraRank);
     b.quantized(p + "attn_output.weight", hidden, g.attentionWidth);
-    b.quantized(p + "indexer.attn_k.weight", g.indexerHeadDimension, hidden);
+    // The indexer's key projection, query projection of the q LoRA and
+    // compressor gate as native rows, which the float projection runs in
+    // fp32 as a router's: glm_dsa_project reads them fp32.
+    b.router(p + "indexer.attn_k.weight", g.indexerHeadDimension, hidden);
     b.floatNorm(p + "indexer.k_norm.weight", g.indexerHeadDimension);
     b.floatValues(p + "indexer.k_norm.bias", g.indexerHeadDimension);
-    b.quantized(p + "indexer.attn_q_b.weight", uint64_t{g.indexerHeads} * g.indexerHeadDimension,
-                g.qLoraRank);
+    b.router(p + "indexer.attn_q_b.weight", uint64_t{g.indexerHeads} * g.indexerHeadDimension,
+             g.qLoraRank);
     b.floatTensor(p + "indexer.proj.weight", g.indexerHeads, hidden);
-    b.quantized(p + "indexer_compressor_gate.weight", g.indexerHeadDimension, hidden);
+    b.router(p + "indexer_compressor_gate.weight", g.indexerHeadDimension, hidden);
     b.floatTensor(p + "indexer_compressor_ape.weight", g.indexerBlockTokens, g.indexerHeadDimension);
   }
 

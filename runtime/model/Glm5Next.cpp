@@ -16,18 +16,6 @@ namespace splash::model {
 
 namespace {
 
-// The mHC mix's fn projection: a small projection of fewer rows than a plane
-// tile (gguf::Builder::smallProjection), F32 or BF16 rows as stored or a
-// quantized tensor of whole tiles, its rows past `rows` zero; the
-// projection's columns to a whole tile, those past its rows padding
-// (Inkling2Loop.cpp readTaps).
-ops::Projection readSmallProjection(WeightFile &file, uint32_t rows, uint32_t inputs, std::string_view label) {
-  ops::QuantizedSegment segment = readQuantizedSegment(file, label);
-  if ((segment.outputSize != rows && segment.outputSize != gguf::tiledRows(rows)) || segment.inputSize != inputs)
-    throw WeightStoreError("GGUF tensor does not match the layout: " + std::string(label));
-  return {static_cast<uint32_t>(gguf::tiledRows(rows)), inputs, ops::BlockWeights{{std::move(segment)}}};
-}
-
 // A tensor [rows, inputs] of float rows (the DSA indexer's F32 score
 // projection) as its image holds it (gguf::Builder::floatTensor): F32 or BF16
 // rows as a float kernel runs them, another type's the F32 values the GPU
@@ -39,11 +27,14 @@ ops::Projection readFloatProjection(WeightFile &file, uint32_t rows, uint32_t in
   return {rows, inputs, ops::BlockWeights{{std::move(segment)}}};
 }
 
-// One mHC mix, in the image's order (GgufImage.cpp Glm5Gguf::mhcImage).
+// One mHC mix, in the image's order (GgufImage.cpp Glm5Gguf::mhcImage): the
+// fn projection as native rows, which the float projection runs in fp32
+// (GlmMhc's gates read them fp32).
 Glm5MhcWeights readMhc(WeightFile &file, const Glm5NextLayout &layout, std::string_view label) {
   Glm5MhcWeights mhc;
   const std::string stem(label);
-  mhc.fn = readSmallProjection(file, layout.mhcMixDimension, layout.streamWidth(), stem + "-fn");
+  mhc.fn = readFloatProjection(file, layout.mhcMixDimension, layout.streamWidth(), stem + "-fn");
+  mhc.fn.destination = ops::FloatOutput::Float32;
   mhc.base = file.section(uint64_t{layout.mhcMixDimension} * kFloat32Bytes, stem + "-base");
   mhc.scale = file.section(3 * kFloat32Bytes, stem + "-scale");
   return mhc;
@@ -71,20 +62,26 @@ Glm5KdaWeights readKdaMixer(WeightFile &file, const BlockTargetFormat &format, c
   return mixer;
 }
 
-// A DSA layer's indexer, in the image's order (Glm5Gguf::dsaMixerImage).
+// A DSA layer's indexer, in the image's order (Glm5Gguf::dsaMixerImage): the
+// key projection, the query projection of the q LoRA and the compressor gate
+// as native rows, which the float projection runs in fp32 (GlmDsa::addProject
+// reads them fp32).
 Glm5IndexerWeights readIndexer(WeightFile &file, const BlockTargetFormat &format, const Glm5NextLayout &layout) {
   Glm5IndexerWeights indexer;
-  indexer.key = format.projection(file, layout.indexerHeadDimension, layout.hiddenSize, "indexer-key");
+  indexer.key = readFloatProjection(file, layout.indexerHeadDimension, layout.hiddenSize, "indexer-key");
+  indexer.key.destination = ops::FloatOutput::Float32;
   indexer.keyNorm = format.norm(file, layout.indexerHeadDimension, "indexer-key-norm");
   indexer.keyNormBias =
       file.section(uint64_t{layout.indexerHeadDimension} * kFloat32Bytes, "indexer-key-norm-bias");
-  indexer.query = format.projection(file, uint64_t{layout.indexerHeads} * layout.indexerHeadDimension,
-                                    layout.qLoraRank, "indexer-query");
+  indexer.query = readFloatProjection(file, uint64_t{layout.indexerHeads} * layout.indexerHeadDimension,
+                                      layout.qLoraRank, "indexer-query");
+  indexer.query.destination = ops::FloatOutput::Float32;
   indexer.scores = readFloatProjection(file, layout.indexerHeads, layout.hiddenSize, "indexer-scores");
-  // The indexer scores in fp32 (ops::BlockIndexer).
+  // The indexer scores in fp32 (ops::GlmDsa).
   indexer.scores.destination = ops::FloatOutput::Float32;
-  indexer.compressorGate =
-      format.projection(file, layout.indexerHeadDimension, layout.hiddenSize, "indexer-compressor-gate");
+  indexer.compressorGate = readFloatProjection(file, layout.indexerHeadDimension, layout.hiddenSize,
+                                               "indexer-compressor-gate");
+  indexer.compressorGate.destination = ops::FloatOutput::Float32;
   indexer.compressorEncoding = file.section(uint64_t{layout.indexerHeadDimension} * layout.indexerBlockTokens *
                                                 kFloat32Bytes,
                                             "indexer-compressor-encoding");
@@ -253,6 +250,10 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Glm5NextWeight
 // the GLM build stage that adds them; a build without them refuses it here.
 std::unique_ptr<QwenTarget> makeQwenTarget(const Glm5NextWeights &, const QwenTargetGeometry &, metal::MetalBackend &,
                                            const ops::ExecutionPlans &, uint32_t) {
+  throw std::invalid_argument("GLM-5.3-Flash's target kernels (KDA, DSA and mHC) are not in this build");
+}
+
+QwenTargetScratchBytes qwenTargetScratchBytes(const Glm5NextLayout &, const QwenTargetGeometry &, uint32_t, uint64_t) {
   throw std::invalid_argument("GLM-5.3-Flash's target kernels (KDA, DSA and mHC) are not in this build");
 }
 

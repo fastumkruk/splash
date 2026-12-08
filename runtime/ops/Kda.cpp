@@ -62,10 +62,10 @@ std::string stateKernel(std::string name, GdnStateFormat format) {
 }
 
 // The values of a row of the packed projection the kernels read: its q, k
-// and v convolution inputs, z, then beta and f (the decay gates' inputs) per
-// value head and channel.
+// and v convolution inputs, z (the output gate's input), beta per value
+// head, then f (the decay gates' inputs) per channel.
 uint64_t packedValues(const KdaShape &shape) {
-  return shape.convolutionDimension + valueWidth(shape) + 2 * shape.valueHeads;
+  return shape.convolutionDimension + 2 * valueWidth(shape) + shape.valueHeads;
 }
 // The bytes of `rows` packed rows, to the last row's last value read.
 uint64_t packedBytes(const KdaShape &shape, uint64_t rows) {

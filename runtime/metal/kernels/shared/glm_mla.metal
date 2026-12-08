@@ -35,7 +35,7 @@ constant constexpr float kScoreScale = 0.0625f; // 1/sqrt(256), kq_scale
 // latent, normalized in fp32, stored to the row's page slot as both the keys
 // and the values (the latent is both), bf16. A row past its sequence's rows
 // writes nothing.
-kernel void glm_mla_kv_store(device const float *latent [[buffer(0)]],
+kernel void glm_mla_kv_store(device const bfloat *latent [[buffer(0)]],
                              device const SplashKvPage *page_table0 [[buffer(1)]],
                              device const SplashKvPage *page_table1 [[buffer(2)]],
                              device const SplashKvPage *page_table2 [[buffer(3)]],
@@ -50,7 +50,7 @@ kernel void glm_mla_kv_store(device const float *latent [[buffer(0)]],
   const SplashAttentionRows rows = splash_attention_rows(layout, params, group.z);
   if (group.y >= rows.rows)
     return;
-  const bfloat value = bfloat(latent[(ulong(rows.first) + group.y) * kDim + tid]);
+  const bfloat value = latent[(ulong(rows.first) + group.y) * kDim + tid];
   const SplashKvPage page = splash_store_page(
       SPLASH_LANE_BINDING(group.z, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7),
       sequence, group.y);

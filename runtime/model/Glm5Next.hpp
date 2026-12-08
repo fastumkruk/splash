@@ -34,6 +34,7 @@
 #include "QwenHybridLayout.hpp"
 #include "QwenTarget.hpp"
 #include "QwenTargetFiles.hpp"
+#include "metal/abi/GlmDsa.h"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
@@ -62,7 +63,7 @@ struct Glm5NextLayout final : QwenHybridLayout {
                           .layers = 45,
                           .hiddenSize = 4096,
                           .vocabularySize = 154880,
-                          // q k v 8192 | forget 8192 | gate 8192 | beta 64.
+                          // q k v 8192 | z 8192 | beta 64 | f 8192.
                           .packedGdnWidth = 41024,
                           // q_a 1536 | kv_a 512 | indexer k 128 | indexer proj 32 | compressor gate 128.
                           .packedFullWidth = 2336,
@@ -135,6 +136,15 @@ struct Glm5NextLayout final : QwenHybridLayout {
             .indexDimension = indexerHeadDimension,
             .valuesTokenMajor = kv::valuesTokenMajorFor(kv::Reads::SelectedBlocks),
             .reads = kv::Reads::SelectedBlocks};
+  }
+  // The GDN layers' state and, after it in a cell, the DSA pending keys and
+  // their compressor gates (GLM_DSA_PENDING_BYTES a layer, metal/abi/GlmDsa.h:
+  // the keys bf16, the gates fp32 after them), in place of the QSA indexer's
+  // pending keys.
+  [[nodiscard]] constexpr GdnStateLayout gdnStateLayout() const noexcept {
+    GdnStateLayout base = QwenHybridLayout::gdnStateLayout();
+    base.auxiliaryBytes = uint64_t{attentionLayerCount()} * GLM_DSA_PENDING_BYTES;
+    return base;
   }
 };
 
@@ -265,5 +275,11 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Glm5NextWeight
                                                          metal::MetalBackend &backend,
                                                          const ops::ExecutionPlans &operators,
                                                          uint32_t prefillChunks);
+// The step scratch a GLM-5.3-Flash target keeps itself
+// (Glm5NextTarget.cpp): the streams, the mHC mixes' rows and the DSA
+// indexer's, as the Qwen4 architecture's (model/Qwen4Steps.cpp).
+[[nodiscard]] QwenTargetScratchBytes qwenTargetScratchBytes(const Glm5NextLayout &layout,
+                                                            const QwenTargetGeometry &geometry,
+                                                            uint32_t prefillChunks, uint64_t tableRowBytes);
 
 } // namespace splash::model
